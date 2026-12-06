@@ -13,11 +13,11 @@
   "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/FTShare-Lab/dsh-plugin-acn.git"
+    "url": "git+https://github.com/nonconvex-tech/dsh-plugin-acn.git"
   },
-  "homepage": "https://github.com/FTShare-Lab/dsh-plugin-acn#readme",
+  "homepage": "https://github.com/nonconvex-tech/dsh-plugin-acn#readme",
   "bugs": {
-    "url": "https://github.com/FTShare-Lab/dsh-plugin-acn/issues"
+    "url": "https://github.com/nonconvex-tech/dsh-plugin-acn/issues"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",

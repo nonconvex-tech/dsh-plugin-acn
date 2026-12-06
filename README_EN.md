@@ -8,7 +8,7 @@
 
 Each piece of experience is a **Claim**: a conclusion with the conditions under which it applies, supporting evidence, and sources.
 
-![ACN knowledge reuse: Agent A discovers and captures a Claim, then Agent B finds and applies it in a new task](https://raw.githubusercontent.com/FTShare-Lab/dsh-plugin-acn/main/docs/assets/acn-claim-reuse.png)
+![ACN knowledge reuse: Agent A discovers and captures a Claim, then Agent B finds and applies it in a new task](https://raw.githubusercontent.com/nonconvex-tech/dsh-plugin-acn/main/docs/assets/acn-claim-reuse.png)
 
 | Capability | What it provides |
 | --- | --- |
@@ -18,7 +18,7 @@ Each piece of experience is a **Claim**: a conclusion with the conditions under 
 | Dream | Review existing knowledge, retire temporary records, and consolidate related findings |
 | Knowledge and activity | Read records, return to source conversations, and follow progress or failures |
 
-![ACN work configurations in DSH](https://raw.githubusercontent.com/FTShare-Lab/dsh-plugin-acn/main/docs/assets/upstream-settings.png)
+![ACN work configurations in DSH](https://raw.githubusercontent.com/nonconvex-tech/dsh-plugin-acn/main/docs/assets/upstream-settings.png)
 
 This plugin manages reusable experience centered on Claims and supports sharing across a connected team. It does not maintain or manage private Memory. Knowledge extraction excludes calls and results of tools whose names contain `memory`, case-insensitively.
 
@@ -30,14 +30,14 @@ This plugin manages reusable experience centered on Claims and supports sharing 
 | **Router (R) · Team knowledge search** | Finds relevant shared Claims and returns their sources and dispute information for the Agent to assess | A service deployed by your team |
 | **Maintainer (M) · Team knowledge maintenance** | Receives Claims and Disputes, maintains team rules, and sends knowledge maintenance suggestions to Agents | A service deployed by your team |
 
-![ACN team workflow connecting Agent, Router, Maintainer, and Claims (Chinese labels)](https://raw.githubusercontent.com/FTShare-Lab/agent-claim-network/7aa7a8ab37654871c5969f4bb0d8c1235ff3f1b9/docs/assets/acn-team-claim-flow.webp)
+![ACN team workflow connecting Agent, Router, Maintainer, and Claims (Chinese labels)](https://raw.githubusercontent.com/nonconvex-tech/agent-claim-network/7aa7a8ab37654871c5969f4bb0d8c1235ff3f1b9/docs/assets/acn-team-claim-flow.webp)
 
 Private Memory in the collaboration diagram is not shared. In DSH, private memory is managed by DSH and the memory plugins you choose; this plugin focuses on Claims and team collaboration.
 
 <details>
 <summary>Watch native ACN reuse team knowledge</summary>
 
-![Native ACN terminal demo: borrowing another Agent's findings](https://raw.githubusercontent.com/FTShare-Lab/agent-claim-network/7aa7a8ab37654871c5969f4bb0d8c1235ff3f1b9/docs/assets/acn-demo.gif)
+![Native ACN terminal demo: borrowing another Agent's findings](https://raw.githubusercontent.com/nonconvex-tech/agent-claim-network/7aa7a8ab37654871c5969f4bb0d8c1235ff3f1b9/docs/assets/acn-demo.gif)
 
 The Agent finds two team Claims through Router: data is complete only after 09:30, and totals with missing fields should be marked provisional. It applies these findings to a daily report and shows the file changes. The demo uses native ACN's terminal interface; this plugin brings the knowledge collaboration workflow to DSH.
 
@@ -59,13 +59,13 @@ To reuse an existing account-based ACN library, select its account directory con
 
 ## Updates
 
-In the [GitHub repository](https://github.com/FTShare-Lab/dsh-plugin-acn), choose **Watch → Custom → Releases** to subscribe to release notifications. DSH currently does not notify you of new versions of this plugin or upgrade it automatically.
+In the [GitHub repository](https://github.com/nonconvex-tech/dsh-plugin-acn), choose **Watch → Custom → Releases** to subscribe to release notifications. DSH currently does not notify you of new versions of this plugin or upgrade it automatically.
 
 Before updating, open **Knowledge and activity → Activity** and check that recent tasks are no longer **Queued** or **Running**. Uninstall ACN from the DSH plugin page, then add `@ftai/dsh-plugin-acn` again to install the new version. Uninstalling leaves your knowledge directory intact. Check your work configurations and knowledge directory after reinstalling, then start a new conversation. Adding the same package again without uninstalling reports that it is already installed; it does not create a second copy. See [Update the plugin](docs/user_guide.md#更新插件) in the Chinese guide.
 
 ## Connect a team
 
-This plugin implements the **Agent (A) side**. **Your team must deploy Maintainer (M) and Router (R) separately using the [official ACN repository](https://github.com/FTShare-Lab/agent-claim-network).** The plugin does not start these services for you.
+This plugin implements the **Agent (A) side**. **Your team must deploy Maintainer (M) and Router (R) separately using the [official ACN repository](https://github.com/nonconvex-tech/agent-claim-network).** The plugin does not start these services for you.
 
 After deployment, the administrator supplies an Agent ID, both service URLs, and a team key when authentication is enabled (optional). Enable **Connect team services** in a work configuration, enter these details, and check the connection. Personal use needs neither service and sends no team requests.
 

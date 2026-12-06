@@ -33,7 +33,7 @@ ACN 让不同 Agent 的工作经验在团队中流动：分享有依据的结论
 
 ### 更新插件
 
-当前 DSH 不会自动检查和提醒本插件的新版本。可以在 [GitHub 仓库](https://github.com/FTShare-Lab/dsh-plugin-acn)点击「Watch → Custom」，勾选「Releases」并保存，订阅后续发版通知；通知方式取决于你的 GitHub 通知设置。
+当前 DSH 不会自动检查和提醒本插件的新版本。可以在 [GitHub 仓库](https://github.com/nonconvex-tech/dsh-plugin-acn)点击「Watch → Custom」，勾选「Releases」并保存，订阅后续发版通知；通知方式取决于你的 GitHub 通知设置。
 
 收到新版本通知后：
 
@@ -120,7 +120,7 @@ Claim 先显示活跃知识，再显示陈旧、弃用知识，各组内最近�
 
 ### 先由团队部署服务
 
-本插件提供 Agent 侧功能。**Maintainer（M）和 Router（R）需要由用户团队从 [ACN 官方仓库](https://github.com/FTShare-Lab/agent-claim-network) 自行安装部署**；部署、鉴权和服务参数以该仓库说明为准。
+本插件提供 Agent 侧功能。**Maintainer（M）和 Router（R）需要由用户团队从 [ACN 官方仓库](https://github.com/nonconvex-tech/agent-claim-network) 自行安装部署**；部署、鉴权和服务参数以该仓库说明为准。
 
 | 角色 | 在协作中负责什么 |
 | --- | --- |
@@ -182,4 +182,4 @@ ACN Agent 侧的收件与处理分两步：先接收团队消息，再由知识�
 
 反馈问题时，提供 DSH 与插件版本、失败时间、错误提示和相关记录 ID 即可。截图中的 Key、账号、个人目录和团队内网地址应遮挡后再分享。
 
-更多操作见[命令与行为参考](command-reference.md)，服务部署见 [ACN 官方仓库](https://github.com/FTShare-Lab/agent-claim-network)，兼容范围见[DSH 兼容说明](dsh-compat.md)。
+更多操作见[命令与行为参考](command-reference.md)，服务部署见 [ACN 官方仓库](https://github.com/nonconvex-tech/agent-claim-network)，兼容范围见[DSH 兼容说明](dsh-compat.md)。

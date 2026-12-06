@@ -93,7 +93,7 @@ describe('upstream settings', () => {
   it.each([zh, en])('offers deployment help and connects the existing identity without creating another member', async (locale) => {
     const english = locale === en; const { api } = setup({ ...snapshot, values: configurationValues({ upstream: 'coding', upstreams: { coding: { ...profile, keyEnv: 'EXAMPLE_TEAM_TOKEN' } } }) }, (key) => locale[key]);
     const guide = english ? 'ACN deployment guide (GitHub)' : 'ACN 部署说明（GitHub）';
-    const link = await screen.findByRole('link', { name: guide }); expect(link.getAttribute('href')).toBe('https://github.com/FTShare-Lab/agent-claim-network'); expect(link.getAttribute('rel')).toContain('noreferrer');
+    const link = await screen.findByRole('link', { name: guide }); expect(link.getAttribute('href')).toBe('https://github.com/nonconvex-tech/agent-claim-network'); expect(link.getAttribute('rel')).toContain('noreferrer');
     fireEvent.click(screen.getByRole('button', { name: english ? 'Configure' : '配置' }));
     fireEvent.click(screen.getByRole('switch', { name: english ? 'Connect team services' : '连接团队服务' }));
     expect(screen.getAllByLabelText('Agent ID')).toHaveLength(1);

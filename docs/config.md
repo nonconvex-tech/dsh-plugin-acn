@@ -12,7 +12,7 @@
 | **知识与模型** | 选择后台模型和所有配置的知识根目录。模型检查成功后保存，取消或失败会保留原模型。 |
 | **偏好** | 设置结果提示，调整 Inbox 过期、Router 查询总超时、HTTP 单次超时及三项重试参数。 |
 
-每份工作配置有自己的 Agent ID 和知识库。新建时只需填写 Agent ID，显示名称可选。单人使用可自取固定名称，例如 `coding`。以后打开这份配置，开启「连接团队服务」并填写 Router、Maintainer 地址及团队鉴权密钥，继续使用同一个 Agent ID 和知识库。两项地址必须同时填写或留空。需要部署服务时可参考[原 ACN 仓库](https://github.com/FTShare-Lab/agent-claim-network)。
+每份工作配置有自己的 Agent ID 和知识库。新建时只需填写 Agent ID，显示名称可选。单人使用可自取固定名称，例如 `coding`。以后打开这份配置，开启「连接团队服务」并填写 Router、Maintainer 地址及团队鉴权密钥，继续使用同一个 Agent ID 和知识库。两项地址必须同时填写或留空。需要部署服务时可参考[原 ACN 仓库](https://github.com/nonconvex-tech/agent-claim-network)。
 
 知识根目录支持 `~/`，也支持 Windows 的 `~\`、盘符绝对路径与带空格的路径。默认根目录仍为 `~/.acn-dsh`，在 Windows 上会展开到当前用户主目录，不会相对于项目目录创建 `~` 文件夹。知识目录输入框可填写系统原生路径；高级 YAML 中的 Windows 路径建议使用单引号，例如 `'D:\ACN data'`，避免双引号的转义规则。
 

@@ -186,7 +186,7 @@ pnpm pack --pack-destination .artifacts
 pnpm smoke:install
 ```
 
-提交前的本机验证不触发远端 CI，Windows runner 的结果应在工作流实际运行后确认。团队契约 job 需要仓库变量 `ACN_REFERENCE_REPOSITORY`，其值为 `FTShare-Lab/agent-claim-network`（不带 URL 协议或 `.git` 后缀）；私有跨仓库访问另用 `ACN_REFERENCE_TOKEN` secret。缺少参考仓库变量会明确失败，不会跳过契约检查。
+提交前的本机验证不触发远端 CI，Windows runner 的结果应在工作流实际运行后确认。团队契约 job 需要仓库变量 `ACN_REFERENCE_REPOSITORY`，其值为 `nonconvex-tech/agent-claim-network`（不带 URL 协议或 `.git` 后缀）；私有跨仓库访问另用 `ACN_REFERENCE_TOKEN` secret。缺少参考仓库变量会明确失败，不会跳过契约检查。
 
 参考提交与 fixture 应一起维护。升级 ACN 或 DSH 后，先核对协议、事件、工具门禁、模型取消和卸载边界，再运行上述检查。测试是否通过以本次命令退出码及 CI 结果为准，不把旧报告的通过数量当作当前结论。
 

@@ -169,7 +169,7 @@ Dream 通过 DSH 子会话自主发现候选、按需探索、暂存、校验、
 
 ## 从已有 ACN 目录导入
 
-如果你已经使用过 [ACN 官方仓库](https://github.com/FTShare-Lab/agent-claim-network) 提供的 Agent 侧功能，你可以使用该命令将历史知识导入本插件。
+如果你已经使用过 [ACN 官方仓库](https://github.com/nonconvex-tech/agent-claim-network) 提供的 Agent 侧功能，你可以使用该命令将历史知识导入本插件。
 
 `/acn-import` 是一次性只读迁移。先让原 ACN 停止写入，找到实际 Agent 目录，例如 `<acn_home>/<upstream>/data/agents/agent-a/`；某些部署还有 `dev/` 一层。传入的目录应直接包含 `claims/` 或 `traces/`，不是整个数据根目录。
 
