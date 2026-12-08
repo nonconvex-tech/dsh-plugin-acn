@@ -24,13 +24,13 @@ export async function readEvidenceFile(workspace: string, privateHome: string, i
   const path = await authorizeFile(workspace, privateHome, input);
   const file = await openSingleFile(path, () => new DreamValidationError('查证仅接受单链接普通文件，不跟随符号链接。'));
   try {
-    const before = await file.stat();
-    requireDream(before.isFile() && before.nlink === 1 && before.size <= maxBytes, '查证仅接受预算内的单链接普通文件。');
+    const before = await file.stat({ bigint: true });
+    requireDream(before.isFile() && before.nlink === 1n && before.size <= maxBytes, '查证仅接受预算内的单链接普通文件。');
     // 固定长度读取避免文件在读取中增长造成无界分配；多读一字节可识别并发增长。
-    const buffer = Buffer.alloc(before.size + 1); let length = 0;
+    const buffer = Buffer.alloc(Number(before.size) + 1); let length = 0;
     while (length < buffer.length) { const read = await file.read(buffer, length, buffer.length - length, length); if (read.bytesRead === 0) break; length += read.bytesRead; }
-    const after = await file.stat(); const current = await fs.lstat(path);
-    requireDream(length === before.size && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs && before.ino === current.ino && before.dev === current.dev && after.nlink === 1 && !current.isSymbolicLink(), '查证读取期间文件发生变化。');
+    const after = await file.stat({ bigint: true }); const current = await fs.lstat(path, { bigint: true });
+    requireDream(BigInt(length) === before.size && before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs && before.ino === current.ino && before.dev === current.dev && after.nlink === 1n && !current.isSymbolicLink(), '查证读取期间文件发生变化。');
     await authorizeFile(workspace, privateHome, input);
     const bytes = buffer.subarray(0, length); let content: string;
     try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { throw new DreamValidationError('查证仅接受 UTF-8 文本。'); }

@@ -1,5 +1,6 @@
 // 导入先验证只读源快照，再逐文件独占发布；中断后重试只补缺失文件。
 import fs from 'node:fs/promises';
+import type { BigIntStats } from 'node:fs';
 import { openSingleFile } from '../store/regular-file.js';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { z } from 'zod';
@@ -20,7 +21,7 @@ const MAX_FILE_BYTES = 16 * 1024 * 1024;
 interface SourceFile { path: string; text: string; stamp: string }
 export interface ImportReport { dryRun: boolean; claims: string[]; traces: string[]; skipped: string[] }
 function invalid(message: string): never { throw new KnowledgeError('validation', message); }
-function stamp(info: Awaited<ReturnType<fs.FileHandle['stat']>>): string { return `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`; }
+function stamp(info: BigIntStats): string { return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`; }
 async function directory(path: string, required = false): Promise<boolean> {
   try { const info = await fs.lstat(path); if (!info.isDirectory() || info.isSymbolicLink()) invalid('Import directories must be regular directories, without symbolic links.'); return true; }
   catch (error) { if (!required && hasCode(error, 'ENOENT')) return false; throw error; }
@@ -28,13 +29,13 @@ async function directory(path: string, required = false): Promise<boolean> {
 async function readSource(path: string): Promise<SourceFile> {
   const file = await openSingleFile(path, () => new KnowledgeError('validation', 'Import accepts single-link regular UTF-8 files without symbolic links.'));
   try {
-    const before = await file.stat();
-    if (!before.isFile() || before.nlink !== 1 || before.size > MAX_FILE_BYTES) invalid('Import accepts single-link regular UTF-8 files up to 16 MiB.');
+    const before = await file.stat({ bigint: true });
+    if (!before.isFile() || before.nlink !== 1n || before.size > MAX_FILE_BYTES) invalid('Import accepts single-link regular UTF-8 files up to 16 MiB.');
     let text: string;
     try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await file.readFile()); }
     catch (error) { if (error instanceof TypeError) invalid('Import source is not valid UTF-8.'); throw error; }
     const snapshot = stamp(before);
-    if (snapshot !== stamp(await file.stat())) invalid('Import source changed while reading; stop source writers and retry.');
+    if (snapshot !== stamp(await file.stat({ bigint: true }))) invalid('Import source changed while reading; stop source writers and retry.');
     return { path, text, stamp: snapshot };
   } finally { await file.close(); }
 }
@@ -97,7 +98,7 @@ export async function importCommand(knowledge: AcnKnowledge, input: string, read
   for (const { value } of traces) if (value.agent !== context.agentId) throw new KnowledgeError('ownership', 'Import contains a Trace owned by another agent.');
   const allFiles = [...claims.map((item) => item.file), ...traces.map((item) => item.file)];
   if (allFiles.length === 0) invalid('No importable data found. Pass the agent directory containing claims/ or traces/.');
-  for (const file of allFiles) if (file.stamp !== stamp(await fs.lstat(file.path))) invalid('Import source changed; stop source writers and retry.');
+  for (const file of allFiles) if (file.stamp !== stamp(await fs.lstat(file.path, { bigint: true }))) invalid('Import source changed; stop source writers and retry.');
   const report: ImportReport = { dryRun: options.has('--dry-run'), claims: [], traces: [], skipped: [] };
   const publish = async (path: string, text: string): Promise<boolean> => {
     if (!report.dryRun) return writeTextAtomicIfAbsent(path, text, context.logger);

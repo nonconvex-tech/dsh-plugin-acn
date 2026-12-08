@@ -29,3 +29,26 @@ it('rejects replacement between lstat and open and closes the rejected descripto
   });
   await expect(openSingleFile(path, () => new Error('Changed file.'))).rejects.toThrow('Changed file.'); expect(closed).toBe(true);
 });
+it('distinguishes adjacent 64-bit file IDs that round to the same number', async () => {
+  const root = await fs.mkdtemp(join(tmpdir(), 'acn-file-')); roots.push(root);
+  const path = join(root, 'file'); await fs.writeFile(path, 'content');
+  const first = 2n ** 53n; const second = first + 1n;
+  expect(Number(first)).toBe(Number(second));
+  const lstat = fs.lstat.bind(fs); const file = await fs.open(path, 'r'); const stat = file.stat.bind(file);
+  let id = first;
+  vi.spyOn(fs, 'lstat').mockImplementation(async (target, options) => {
+    const info = await lstat(target, options);
+    info.ino = options?.bigint ? id : Number(id);
+    return info;
+  });
+  vi.spyOn(fs, 'open').mockImplementationOnce(() => { id = second; return Promise.resolve(file); });
+  vi.spyOn(file, 'stat').mockImplementation(async (options) => {
+    const info = await stat(options);
+    info.ino = options?.bigint ? id : Number(id);
+    return info;
+  });
+  try {
+    await expect(openSingleFile(path, () => new Error('Changed file.'))).rejects.toThrow('Changed file.');
+    expect(file.fd).toBe(-1);
+  } finally { await file.close(); }
+});

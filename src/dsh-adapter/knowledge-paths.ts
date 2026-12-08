@@ -22,7 +22,7 @@ async function* linkedFiles(root: string, signal: AbortSignal): AsyncGenerator<s
       signal.throwIfAborted();
       const path = join(directory, entry.name);
       if (entry.isDirectory()) directories.push(path);
-      else if (entry.isFile()) { try { const info = await fs.lstat(path); if (info.nlink > 1) yield `${info.dev}:${info.ino}`; } catch (error) { if (!hasCode(error, 'ENOENT')) throw error; } }
+      else if (entry.isFile()) { try { const info = await fs.lstat(path, { bigint: true }); if (info.nlink > 1n) yield `${info.dev}:${info.ino}`; } catch (error) { if (!hasCode(error, 'ENOENT')) throw error; } }
     }
   }
 }
@@ -33,7 +33,7 @@ export function protectKnowledgePaths(ctx: Context, knowledge: AcnKnowledge): vo
     for await (const identity of linkedFiles(privateHome, signal)) privateLinks.add(identity);
     if (privateLinks.size === 0) return false;
     if (recursive) { for await (const identity of linkedFiles(path, signal)) if (privateLinks.has(identity)) return true; }
-    else { const info = await fs.lstat(path); return privateLinks.has(`${info.dev}:${info.ino}`); }
+    else { const info = await fs.lstat(path, { bigint: true }); return privateLinks.has(`${info.dev}:${info.ino}`); }
     return false;
   };
   const validated = new WeakMap<object, { fingerprint: string; cwd: string }>();
