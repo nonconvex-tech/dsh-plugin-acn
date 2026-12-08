@@ -15,7 +15,7 @@ import { ClaimEditStore } from '../store/claim-edits.js';
 import { UploadStore } from '../store/uploads.js';
 import { removeFile, cleanupAtomicTemps } from '../store/atomic.js';
 import { hasCode, LockTimeoutError, StoreError } from '../store/errors.js';
-import { withFileLock } from '../store/lock.js';
+import { isWindowsLockRefusal, withFileLock } from '../store/lock.js';
 import { KnowledgeError, RevisionConflict } from './errors.js';
 import { ClaimUpdateSchema, DEFAULT_TRACE_TASK_PAGE_LIMIT, MAX_TRACE_TASK_PAGE_LIMIT } from './types.js';
 import type { ClaimDetail, ClaimListPage, ClaimListQuery, ClaimUpdate, ClaimUpdateResult, KnowledgeVersion, TraceDetail, TraceListPage, TraceListQuery } from './types.js';
@@ -186,7 +186,14 @@ export class AcnKnowledge {
       const boundary = await AnalysisReadBoundary.begin(context.paths.root);
       const result = await action(); await boundary.finish(context.paths.root); signal?.throwIfAborted(); return result;
     }, { signal, timeoutMs: lockTimeoutMs ?? context.lockTimeoutMs }); }
-    catch (error) { signal?.throwIfAborted(); if (error instanceof LockTimeoutError) throw new KnowledgeBusy(); throw error; }
+    catch (error) {
+      signal?.throwIfAborted();
+      // 非阻塞预读没有等待锁目录删除的时间。只延后本次预读，读写正文的权限错误仍上抛。
+      if (lockTimeoutMs === 0 && error instanceof StoreError && error.kind === 'io'
+        && isWindowsLockRefusal(error.cause) && error.cause.path === context.paths.knowledgeLock) throw new KnowledgeBusy();
+      if (error instanceof LockTimeoutError) throw new KnowledgeBusy();
+      throw error;
+    }
   }
   private async notifyChanged(signal?: AbortSignal): Promise<void> {
     this.cache = undefined;

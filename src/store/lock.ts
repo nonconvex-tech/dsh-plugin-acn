@@ -10,6 +10,10 @@ import { hasCode, LockTimeoutError, StoreError } from './errors.js';
 const heldLocks = new AsyncLocalStorage<readonly string[]>();
 export interface LockOptions { timeoutMs?: number | undefined; staleMs?: number | undefined; signal?: AbortSignal | undefined }
 
+export function isWindowsLockRefusal(error: unknown): error is NodeJS.ErrnoException {
+  return process.platform === 'win32' && hasCode(error, 'EPERM') && typeof error === 'object' && error !== null && 'syscall' in error && error.syscall === 'mkdir';
+}
+
 // 生命周期锁不参与领域锁的嵌套排序；调用方必须在释放前停止所有受保护工作。
 export async function acquireFileLease(path: string, options: LockOptions = {}): Promise<{ check(): void; release(): Promise<void> }> {
   options.signal?.throwIfAborted();
@@ -30,7 +34,7 @@ export async function acquireFileLease(path: string, options: LockOptions = {}):
     } catch (error) {
       options.signal?.throwIfAborted();
       // NTFS 删除中的锁目录可能暂时拒绝同名 mkdir；不改用别的锁路径或绕过互斥。
-      if (process.platform === 'win32' && hasCode(error, 'EPERM') && typeof error === 'object' && error !== null && 'syscall' in error && error.syscall === 'mkdir' && pendingDeleteRetries < 5 && performance.now() < deadline) {
+      if (isWindowsLockRefusal(error) && pendingDeleteRetries < 5 && performance.now() < deadline) {
         await delay(Math.min(10 * 2 ** pendingDeleteRetries++, Math.max(1, deadline - performance.now())), undefined, { signal: options.signal });
         continue;
       }

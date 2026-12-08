@@ -1,5 +1,6 @@
 // 用真实磁盘和可控读取屏障核对整批快照、写后通知和冻结游标的并发边界。
 import fs from 'node:fs/promises';
+import lockfile from 'proper-lockfile';
 import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, it, vi } from 'vitest';
 import { KnowledgeBusy } from '../../src/knowledge/alignment.js';
@@ -21,6 +22,21 @@ const fixture = () => formationFixture(() => Promise.resolve({ text: JSON.string
 function gate() { let open = () => {}; const promise = new Promise<void>((resolve) => { open = resolve; }); return { promise, open }; }
 
 describe('knowledge read and publication conflicts', () => {
+  it('defers only the nonblocking notice when Windows refuses to recreate a knowledge lock', async () => {
+    const f = await fixture(); const sessions = new KnowledgeSessions(f.knowledge);
+    try {
+      await sessions.freeze('notice', 'startup');
+      await new ClaimStore(f.knowledge.context()).write(sampleClaim());
+      const denied = Object.assign(new Error('Pending deletion'), { code: 'EPERM', syscall: 'mkdir', path: f.knowledge.context().paths.knowledgeLock });
+      vi.stubGlobal('process', { ...process, platform: 'win32' });
+      const lock = vi.spyOn(lockfile, 'lock').mockRejectedValueOnce(denied).mockRejectedValueOnce(denied);
+      expect(await sessions.prepare('notice')).toBeNull();
+      expect(lock).toHaveBeenCalledTimes(2);
+      expect(await sessions.prepare('notice')).not.toBeNull();
+      lock.mockRejectedValueOnce(Object.assign(new Error('Denied'), { code: 'EPERM', syscall: 'open' }));
+      await expect(sessions.prepare('notice')).rejects.toMatchObject({ kind: 'io' });
+    } finally { vi.restoreAllMocks(); vi.unstubAllGlobals(); await f.close(); }
+  });
   it.each(['list', 'read', 'traces', 'read_trace', 'update'])('reports %s lock contention as a retryable tool result without exposing paths', async (action) => {
     const f = await fixture(); const context = f.knowledge.context(); const claim = await new ClaimStore(context).write(sampleClaim());
     const { revision } = await f.knowledge.readClaim(claim.id); context.lockTimeoutMs = 0;
