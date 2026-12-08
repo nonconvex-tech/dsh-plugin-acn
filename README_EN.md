@@ -69,7 +69,7 @@ This plugin implements the **Agent (A) side**. **Your team must deploy Maintaine
 
 After deployment, the administrator supplies an Agent ID, both service URLs, and a team key when authentication is enabled (optional). Enable **Connect team services** in a work configuration, enter these details, and check the connection. Personal use needs neither service and sends no team requests.
 
-In team mode, formed Claims and Disputes are shared with Maintainer. Router results are candidates for the assistant to assess; the Agent processes team suggestions against its local knowledge. Traces are not uploaded directly to the team. Knowledge processing uses the selected model provider.
+In team mode, formed Claims and Disputes are shared with Maintainer. Router results are candidates for the assistant to assess; the Agent processes team suggestions against its local knowledge. Traces are not uploaded directly to the team. Knowledge processing uses the selected model provider. Open **Knowledge and activity → Activity** to check local changes and team delivery separately.
 
 ## Maintenance and development
 

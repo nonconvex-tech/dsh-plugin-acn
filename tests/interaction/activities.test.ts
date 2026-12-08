@@ -81,3 +81,24 @@ it('projects valid public result links and omits malformed IDs', () => {
   expect(activityDetails({ entityIds: ['claim_00000001', 'dispute_00000001', 'trace_00000001'], updatedClaimIds: ['claim_00000001'], privateData: 'hidden' }).entityIds).toEqual(['claim_00000001', 'dispute_00000001', 'trace_00000001']);
   expect(activityDetails({ entityIds: ['not-an-id'] }).entityIds).toEqual([]);
 });
+
+it('distinguishes unchanged work from local changes without treating zero updates as an empty inbox', async () => {
+  const f = await flowHarness(new ScriptAdapter([]));
+  try {
+    const queue = new JobQueue(f.knowledge.context());
+    for (const result of [{ changed: false }, { applied: false }, { skipped: true }, { skipped: 'empty' }]) {
+      const job = await queue.enqueue('recap', {});
+      await queue.settle(job, 'succeeded', { result });
+      expect((await allActivities(f.knowledge)).find((row) => row.id === job.id)?.summaryInfo?.code).toBe('no_changes');
+    }
+    const received = await queue.enqueue('inbox', {});
+    await queue.settle(received, 'succeeded', { result: { pulled: 1, handled: 1, applied: 0, warnings: [] } });
+    expect((await allActivities(f.knowledge)).find((row) => row.id === received.id)?.summaryInfo).toBeUndefined();
+  } finally { await f.close(); }
+});
+it('distinguishes team auth, model auth and a sync already running', () => {
+  expect(messageInfo('团队鉴权异常').code).toBe('check_auth');
+  expect(messageInfo('模型鉴权异常').code).toBe('task.model_auth');
+  expect(messageInfo('收件同步仍在进行。', 'busy').code).toBe('sync_wait');
+  expect(displayMessage('', (_zh, en) => en, { code: 'legacy' })).toBe('');
+});

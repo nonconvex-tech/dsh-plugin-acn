@@ -1,6 +1,6 @@
 // 配置写入交给宿主的 profile 锁、原子持久化和 Loader 重载，防止覆盖其他页面的修改。
 import { createHash } from 'node:crypto';
-import { messageInfo } from '../interaction-messages.js';
+import { messageInfo, type MessageInfo } from '../interaction-messages.js';
 import { access, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname } from 'node:path';
@@ -28,6 +28,12 @@ import { CredentialRequestSchema } from '../credentials.js';
 import type { CredentialRequest, CredentialResult } from '../credentials.js';
 
 declare module '@deepseek-ai/cordis' { interface Context { acnConfiguration: ConfigurationService } }
+
+// 空消息表示没有额外提示。保留调用方显式提供的分类，包括只有分类的回复。
+function withMessageInfo<T extends { message: string; messageInfo?: MessageInfo | undefined }>(reply: T): T {
+  if (reply.messageInfo || !reply.message.trim()) return reply;
+  return { ...reply, messageInfo: messageInfo(reply.message) };
+}
 
 export function configurationRevision(raw: Record<string, unknown>): string {
   return createHash('sha256').update(JSON.stringify(raw)).digest('hex');
@@ -73,7 +79,7 @@ export class ConfigurationService extends TypertRemoteService {
   }
   async credential(request: CredentialRequest, signal?: AbortSignal): Promise<CredentialResult> {
     const result = request.action !== 'check' ? await this.serialize(() => this.credentialOperation(request, signal)) : await this.credentialOperation(request, signal);
-    return { ...result, messageInfo: result.messageInfo ?? messageInfo(result.message) };
+    return withMessageInfo(result);
   }
   private async credentialOperation(request: CredentialRequest, signal?: AbortSignal): Promise<CredentialResult> {
     const parsed = CredentialRequestSchema.safeParse(request);
@@ -119,7 +125,7 @@ export class ConfigurationService extends TypertRemoteService {
     // Gateway 调用会重绑定 Service tracker；领域实例必须从配置行自己的隔离作用域取。
     const pool = this.entry().fiber?.ctx.get('acnRuntime');
     const result = await executeInteraction(pool?.ctx ?? this.ctx, request, pool, signal);
-    return { ...result, messageInfo: result.messageInfo ?? messageInfo(result.message), ...(result.session === undefined ? {} : { session: { ...result.session, messageInfo: messageInfo(result.session.message) } }) };
+    return withMessageInfo(result.session === undefined ? result : { ...result, session: withMessageInfo(result.session) });
   }
   constructor(ctx: Context) {
     super(ctx, 'acnConfiguration');

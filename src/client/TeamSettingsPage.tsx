@@ -137,8 +137,18 @@ export function TeamSettingsPage({ api, t, openKnowledge, initialTab = 'upstream
       setCheckResult(undefined);
     }
   }
+  function checkTeamAddresses() {
+    if (!editor?.team) return true;
+    if (editor.value.routerEndpoint.trim() && editor.value.maintainerEndpoint.trim()) return true;
+    setCheckResult(undefined);
+    feedback(!editor.value.routerEndpoint.trim()
+      ? c('请填写有效的 Router 地址。', 'Enter a valid Router URL.')
+      : c('请填写有效的 Maintainer 地址。', 'Enter a valid Maintainer URL.'), true);
+    return false;
+  }
   async function saveProfile(confirmedDefault = false) {
     if (editor === undefined) return;
+    if (!checkTeamAddresses()) return;
     if (identityCredentialMismatch) { feedback(c('Agent ID 已改变，请填写新身份的团队鉴权密钥，或明确移除密钥绑定后保存。', 'The Agent ID changed. Enter the new identity’s team key, or explicitly remove the key binding before saving.'), true); return; }
     if (editor.connectionConflict) { feedback(c('请先选择保留哪一份团队连接。', 'Choose which team connection to retain first.'), true); return; }
     const reference = editor.secret === '' ? editor.reference : editor.pendingReference && editor.pendingValue === editor.secret ? editor.pendingReference : newCredentialReference();
@@ -174,7 +184,7 @@ export function TeamSettingsPage({ api, t, openKnowledge, initialTab = 'upstream
     }
   }
   async function checkProfile() {
-    if (editor === undefined) return;
+    if (editor === undefined || !checkTeamAddresses()) return;
     const connection = { ...editor.value, routerEndpoint: editor.value.routerEndpoint.trim(), maintainerEndpoint: editor.value.maintainerEndpoint.trim(), keyEnv: editor.removeSecret ? '' : editor.value.keyEnv, name: editor.value.name || editor.value.agentId };
     const parsed = UpstreamSchema.safeParse(connection);
     // 与保存复用同一规则；格式错误不能进入 RPC 后变成“离线可保存”。

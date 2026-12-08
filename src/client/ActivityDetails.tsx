@@ -10,14 +10,25 @@ export function activityState(item: Activity, c: Copy): string {
   if (item.state === 'succeeded' && item.incompleteCandidates?.length) return c('部分完成，有未完成项', 'Partially completed; unfinished items');
   if (item.state === 'succeeded' && item.budgetLimited) return c('已按额度收尾', 'Closed at the request budget');
   if (item.state === 'succeeded' && item.warnings?.length) return c('本地完成，有警告', 'Locally completed with warnings');
-  return ({ queued: c('等待处理', 'Queued'), running: c('正在处理', 'Running'), succeeded: item.kind ? c('已应用到本地', 'Applied locally') : c('已完成', 'Completed'), failed: c('处理失败', 'Failed'), paused: c('已暂停', 'Paused'), cancelled: c('已取消', 'Cancelled'), rejected: c('团队拒绝，未投递', 'Rejected; not delivered') })[item.state] ?? item.state;
+  return ({ queued: c('等待处理', 'Queued'), running: c('正在处理', 'Running'), succeeded: item.kind && item.summaryInfo?.code !== 'no_changes' ? c('已应用到本地', 'Applied locally') : c('已完成', 'Completed'), failed: c('处理失败', 'Failed'), paused: c('已暂停', 'Paused'), cancelled: c('已取消', 'Cancelled'), rejected: c('团队拒绝，未投递', 'Rejected; not delivered') })[item.state] ?? item.state;
 }
 export function activitySummary(item: Activity, c: Copy): string {
   if (item.kind === 'delivery' && item.state === 'succeeded') return c('此版本已收到团队投递确认。', 'This version was acknowledged by the team.');
-  if (c('中文', 'English') === '中文') return item.summary;
-  if (item.summaryInfo !== undefined) return displayMessage(item.summary, c, item.summaryInfo);
+  if (item.state === 'cancelled' || item.state === 'paused') {
+    if (item.summaryInfo) return displayMessage(item.summary, c, item.summaryInfo);
+    if (item.retryable === false && item.summary) return c(item.summary, item.state === 'paused'
+      ? 'Finish the pending changes in the original application.' : 'Processing was cancelled.');
+    return activityState(item, c);
+  }
+  const unchanged = item.summaryInfo?.code === 'no_changes';
+  if (c('中文', 'English') === '中文') {
+    if (!unchanged || /没有知识变更|没有需要新增处理的内容/.test(item.summary)) return item.summary;
+    return ['本轮没有知识变更。', item.counts && Object.keys(item.counts).length ? item.summary : ''].filter(Boolean).join(' ');
+  }
+  if (!unchanged && item.summaryInfo !== undefined) return displayMessage(item.summary, c, item.summaryInfo);
   const labels: Record<string, string> = { claimCount: 'Claims updated', disputeCount: 'Disputes formed', traceCount: 'Traces formed', applied: 'Claims updated', handled: 'Inbox items handled', uploadedClaims: 'Claims delivered', reportedDisputes: 'Disputes reported', modelSteps: 'Exploration requests', wrapUpSteps: 'Closing requests' };
   const counts = Object.entries(item.counts ?? {}).map(([key, value]) => `${labels[key] ?? key}: ${value}`);
+  if (unchanged) return ['No knowledge changes.', ...counts].join(' ');
   if (counts.length) return counts.join('; ');
   if (/^[^\u0080-\uFFFF]*$/u.test(item.summary)) return item.summary;
   return item.state === 'queued' || item.state === 'running' || item.state === 'failed' ? 'No completed result yet.' : 'Local processing completed. Review any warnings and unfinished items below.';

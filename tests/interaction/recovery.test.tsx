@@ -186,3 +186,22 @@ it('reuses the staged reference after the key store response is lost', async () 
   const original = stored[0]?.[0];if (original?.action !== 'store') throw new Error('Expected store.');
   expect(vi.mocked(f.api.save).mock.calls[0]?.[0].values.upstreams?.['coding']?.keyEnv).toBe(original.reference);
 });
+
+it('reloads partial delivery results while keeping the failure and allows filtering cancelled tasks', async () => {
+  let reads = 0;
+  const interact = vi.fn<InteractionApi['interact']>((request) => {
+    if (request.action === 'retry_delivery') return Promise.resolve({ ok: false, message: '部分投递失败' });
+    reads++;
+    const item = { id: 'delivery-a', kind: 'delivery', state: 'failed', attempts: reads, updatedAt: reads, unseen: false, summary: '失败', retryable: true };
+    return Promise.resolve({ ok: true, message: '', knowledge: { key: 'coding', name: 'Example', items: [], omitted: 0, pendingClaims: 1, pendingDisputes: 0, activities: reads === 1 ? [item, { ...item, id: 'delivery-b' }] : [item] } });
+  });
+  render(<KnowledgePanel api={{ read: vi.fn().mockResolvedValue(snapshot), save: vi.fn(), interact }} initialKey="coding" initialTab="activity" c={c} />);
+  const buttons = await screen.findAllByRole('button', { name: '重试团队投递' });
+  expect(buttons).toHaveLength(2);
+  if (!buttons[0]) throw new Error('Missing delivery retry action');
+  fireEvent.click(buttons[0]);
+  await waitFor(() => { expect(screen.getAllByRole('button', { name: '重试团队投递' })).toHaveLength(1); });
+  expect(screen.getByText('部分投递失败')).toBeDefined();
+  fireEvent.change(screen.getByLabelText('活动结果'), { target: { value: 'cancelled' } });
+  await waitFor(() => { expect(interact.mock.calls.at(-1)?.[0]).toMatchObject({ action: 'activity', state: 'cancelled' }); });
+});

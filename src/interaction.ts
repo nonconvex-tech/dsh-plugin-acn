@@ -32,7 +32,7 @@ const ReferenceIdSchema = z.union([ClaimIdSchema, DisputeIdSchema, TraceIdSchema
 export const KnowledgeReferenceSchema = z.object({ key: z.string(), id: ReferenceIdSchema, item: KnowledgeItemSchema.optional() });
 export type KnowledgeReference = z.infer<typeof KnowledgeReferenceSchema>;
 export const TeamConnectionInputSchema = z.union([ConnectionSchema, UpstreamSchema.safeExtend({ id: z.string().optional() })]);
-export const ConnectionChecksSchema = z.array(z.object({ service: z.enum(['router', 'maintainer']), state: z.enum(['ok', 'failed']), message: z.string() }));
+export const ConnectionChecksSchema = z.array(z.object({ service: z.enum(['router', 'maintainer']), state: z.enum(['ok', 'failed']), message: z.string(), messageInfo: MessageInfoSchema.optional() }));
 export const InteractionRequestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('session'), sessionId: z.string() }),
   z.object({ action: z.literal('select'), sessionId: z.string(), key: z.string() }),

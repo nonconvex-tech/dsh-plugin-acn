@@ -49,7 +49,12 @@ export async function checkTeamConnection(ctx: Context, connection: Extract<Inte
         return { service, state: 'failed' as const, message: messages[reason] ?? messages['network'] ?? '' };
       }
     }));
-    return { ok: !signal?.aborted && checks.every((item) => item.state === 'ok'), message: signal?.aborted ? '检查已取消。' : checks.every((item) => item.state === 'ok') ? '团队连接检查通过。' : '部分团队服务不可用；可保存配置并继续本地工作，团队同步前需恢复连接。', checks };
+    const ok = !signal?.aborted && checks.every((item) => item.state === 'ok');
+    return {
+      ok,
+      message: signal?.aborted ? '检查已取消。' : ok ? '团队连接检查通过。' : '部分团队服务不可用；可保存配置并继续本地工作，团队同步前需恢复连接。',
+      checks: checks.map((item) => ({ ...item, messageInfo: messageInfo(item.message) })),
+    };
   } finally { await team.close(); }
 }
 
@@ -189,6 +194,7 @@ export async function executeInteraction(ctx: Context, input: InteractionRequest
     const job = await services.formation?.recap(session.id);
     return { ok: services.formation !== undefined, message: services.formation === undefined ? '知识形成组件未启用。' : job == null ? '没有可复盘的新增内容。' : '复盘已入队，可在处理活动中查看。' };
   } catch (error) {
+    if (request.action === 'probe') return { ok: false, message: '模型未正常完成检查，保留原模型。请检查模型配置或重试。' };
     return { ok: false, message: error instanceof JobError ? error.message : '操作未完成。请检查连接、知识模型和本地存储后重试。', ...(error instanceof JobError ? { messageInfo: messageInfo(error.message, error.kind) } : {}) };
   }
 }

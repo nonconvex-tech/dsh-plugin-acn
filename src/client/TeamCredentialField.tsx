@@ -26,7 +26,8 @@ export function TeamCredentialField({ reference, api, c, disabled, value, change
     </div></div>
     {(bound || status?.configured || removed) && remove && <button type="button" className="acn-btn" disabled={disabled} onClick={remove}>{removed ? c('撤销移除', 'Undo removal') : c('移除密钥绑定', 'Remove key binding')}</button>}
     {removed && <p role="status" style={muted}>{c('保存后新启动的会话不再发送团队密钥，已启动的会话仍保留原连接。', 'New sessions will not send a team key after saving. Existing sessions retain their connection.')}</p>}
-    {!removed && <p style={muted}>{(status === undefined ? '' : displayMessage(status.message, c, status.messageInfo)) || (status?.configured ? c('已设置密钥。留空保留现有密钥，输入新密钥可替换。', 'Key configured. Leave blank to keep it, or enter a replacement.') : c('点击「保存配置」时保存密钥，由 DSH 托管。', 'The key is stored by DSH when you save the configuration.'))}</p>}
-    {!removed && (status?.writable === false || status?.ok === false) && <p style={muted}>{c('仍可输入密钥检查连接；保存新密钥需要可写的 DSH 凭据托管服务。', 'You can still enter a key to check the connection. Saving a new key requires writable DSH credential storage.')}</p>}
+    {!removed && <p style={muted}>{status?.ok === false ? displayMessage(status.message, c, status.messageInfo) || c('无法读取密钥状态，请重新打开配置。', 'Could not read key status; reopen configuration.') : (status?.configured ? c('已设置密钥。留空保留现有密钥，输入新密钥可替换。', 'Key configured. Leave blank to keep it, or enter a replacement.') : c('点击「保存配置」时保存密钥，由 DSH 托管。', 'The key is stored by DSH when you save the configuration.'))}</p>}
+    {!removed && status?.ok === false && status.writable !== false && <p style={muted}>{c('仍可输入密钥检查连接。本次检查不会保存密钥。', 'You can still enter a key to test the connection without saving it.')}</p>}
+    {!removed && status?.ok && status.writable === false && <p style={muted}>{c('仍可输入密钥检查连接；保存新密钥需要可写的 DSH 凭据托管服务。', 'You can still enter a key to check the connection. Saving a new key requires writable DSH credential storage.')}</p>}
   </div>;
 }

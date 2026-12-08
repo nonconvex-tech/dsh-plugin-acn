@@ -66,13 +66,17 @@ export const messageInfo = (message: string, kind?: string): MessageInfo => {
   const entityId = message.match(/\b(?:claim|dispute)_[0-9a-f]{8}\b/)?.[0];
   const statusText = message.match(/status=(\d{3})/)?.[1]; const status = statusText === undefined ? undefined : Number(statusText);
   let code = kind === undefined ? '' : `task.${kind}`;
+  if (kind === 'busy' && message.includes('收件同步仍在进行')) return { code: 'sync_wait' };
   if (!code && /Router 概览暂不可用|Maintainer 收件或确认未完成|同步失败/.test(message)) code = 'sync_partial';
   if (!code && /收件同步完成：拉取 (\d+) 条/.test(message)) return { code: 'sync_complete', count: Number(message.match(/拉取 (\d+) 条/)?.[1] ?? 0) };
-  if (!code && /Router 概览暂不可用|Maintainer 收件或确认未完成|同步失败/.test(message)) code = 'sync_partial';
   if (!code && /会话.*身份|知识归属|原连接|原 Agent ID/.test(message)) code = 'bound_identity';
   if (!code && /只能重试已失败/.test(message)) code = 'retry_state';
   if (!code && /^(router|maintainer) POST/u.test(message)) code = /鉴权|认证/.test(message) ? 'delivery.auth' : 'delivery.retryable';
-  if (!code && /鉴权|认证/.test(message)) code = 'task.model_auth';
+  if (!code && /NO_ADAPTER|UNKNOWN_MODEL/.test(message)) code = 'task.route';
+  if (!code && /鉴权|认证/.test(message)) {
+    if (/团队|Router|Maintainer/i.test(message)) code = 'check_auth';
+    else if (/模型|提供商/.test(message)) code = 'task.model_auth';
+  }
   if (!code && /409/.test(message)) code = 'delivery.rejected';
   if (!code && /待上传版本/.test(message)) code = 'delivery.version';
   if (!code && /收件|同步/.test(message)) code = 'sync_partial';

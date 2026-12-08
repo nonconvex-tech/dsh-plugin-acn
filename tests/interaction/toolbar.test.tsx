@@ -109,3 +109,27 @@ it.each([false, true])('does not block ordinary chat in an unbound session and o
   expect(screen.queryByRole('menuitem', { name: '同步收件' })).toBeNull();
   expect(interact.mock.calls.every(([request]) => request.action === 'session')).toBe(true);
 });
+
+it('treats an explicit cancellation as a neutral status with a retry, without reporting a failure', async () => {
+  const { interact } = composer(true);
+  const button = await screen.findByRole('button', { name: /ACN.*示例团队/ });
+  const message = '已取消同步等待，已持久化的收件保留，可继续使用本地知识。';
+  const cancelled = SessionViewSchema.parse({ sessionId: 'session-a', key: 'team-a', name: teamChoice.name, locked: true, available: true, phase: 'failed', needsPreparation: false, message, defaultConnection: '', showCompletion: true, choices: [teamChoice] });
+  interact.mockResolvedValue({ ok: true, session: cancelled, message: '' });
+  fireEvent.click(button);
+  fireEvent.click(screen.getByRole('menuitem', { name: '同步收件' }));
+  await waitFor(() => { expect(interact.mock.calls.some(([request]) => request.action === 'sync')).toBe(true); });
+  fireEvent.click(button);
+  expect(await screen.findByRole('menuitem', { name: '重试同步' })).toBeDefined();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getAllByText(message)).toHaveLength(1);
+});
+it('does not reuse a success message when another action fails without a message', async () => {
+  const { interact } = composer(true);
+  const button = await screen.findByRole('button', { name: /ACN.*示例团队/ });
+  const session = SessionViewSchema.parse({ sessionId: 'session-a', key: 'team-a', name: teamChoice.name, locked: true, available: true, phase: 'ready', message: '收件同步完成：拉取 0 条。', defaultConnection: '', showCompletion: true, choices: [teamChoice] });
+  interact.mockResolvedValue({ ok: false, session, message: '' });
+  fireEvent.click(button); fireEvent.click(screen.getByRole('menuitem', { name: '复盘本次会话' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('操作未完成');
+  expect(screen.queryByText(session.message)).toBeNull();
+});

@@ -1,6 +1,6 @@
 // 会话工具栏显示固定归属、收件准备与修复入口；仅来源会话显示新产生的结果。
 import { activityState, activitySummary } from './ActivityDetails.js';
-import { displayMessage } from '../interaction-messages.js';
+import { displayMessage, messageInfo } from '../interaction-messages.js';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
@@ -30,6 +30,9 @@ async function readDraft(api: InteractionApi, sessionId: string, _c: Copy, signa
 export function SessionToolbar(props: Props) {
   const subagent = props.useSession((session: { subagent: unknown }) => session.subagent !== null);
   return subagent ? null : <SessionControls key={props.sessionId} {...props} />;
+}
+function cancelledSync(view: SessionView | undefined) {
+  return view?.phase === 'failed' && (view.messageInfo ?? messageInfo(view.message)).code === 'sync_cancelled';
 }
 function SessionControls({ api, c, block, openSettings, openKnowledge, sessionId, useSession, suppressed = false }: Props) {
   const running = useSession((session: { running: boolean }) => session.running);
@@ -89,7 +92,11 @@ function SessionControls({ api, c, block, openSettings, openKnowledge, sessionId
         const data = knowledge.knowledge;
         setAttention({ key: data.key, count: data.attentionCount ?? data.pendingClaims + data.pendingDisputes + data.activities.filter((item) => item.state === 'failed' || item.state === 'paused').length });
         const item = data.activities.find((activity) => activity.sessionId === sessionId && activity.unseen && ['succeeded', 'failed'].includes(activity.state) && !seen.current.has(`${data.key}:${activity.id}:${activity.updatedAt}`));
-        if (item !== undefined && view?.showCompletion !== false) setCompletion({ ...item, runtimeKey: data.key });
+        setCompletion((current) => {
+          if (!result.session?.showCompletion) return undefined;
+          if (current?.runtimeKey === data.key && data.activities.some((row) => row.id === current.id && row.updatedAt === current.updatedAt)) return current;
+          return item === undefined ? undefined : { ...item, runtimeKey: data.key };
+        });
       } catch { /* 轮询失败不撤销已验证的归属；显式同步和活动页提供重试。 */ }
       finally { active = false; }
     }
@@ -98,8 +105,18 @@ function SessionControls({ api, c, block, openSettings, openKnowledge, sessionId
   }, [api, sessionId, view?.key, view?.showCompletion, loadError, visible, block]);
   const showCompletion = visible && !inDialog && completion?.runtimeKey === view?.key && !suppressed && !menu && notice === undefined && view?.showCompletion === true;
   useEffect(() => {
+    if (!view?.showCompletion || completion?.runtimeKey !== view.key) setCompletion(undefined);
+  }, [view?.key, view?.showCompletion, completion?.runtimeKey]);
+  useEffect(() => {
     if (completion === undefined || !showCompletion) return;
-    let second = 0; const first = requestAnimationFrame(() => { second = requestAnimationFrame(() => { seen.current.add(`${completion.runtimeKey}:${completion.id}:${completion.updatedAt}`); void api.interact({ action: 'ack', key: completion.runtimeKey, id: completion.id, version: completion.updatedAt }).catch(() => { seen.current.delete(`${completion.runtimeKey}:${completion.id}:${completion.updatedAt}`); }); }); });
+    let second = 0;
+    const first = requestAnimationFrame(() => { second = requestAnimationFrame(() => {
+      const version = `${completion.runtimeKey}:${completion.id}:${completion.updatedAt}`;
+      if (seen.current.has(version)) return;
+      // 已展示的版本在当前会话内只提示一次。回执失败时，服务端仍可在下次打开时再次展示。
+      seen.current.add(version);
+      void api.interact({ action: 'ack', key: completion.runtimeKey, id: completion.id, version: completion.updatedAt }).catch(() => undefined);
+    }); });
     const timer = setTimeout(() => { setCompletion(undefined); }, 5000);
     return () => { cancelAnimationFrame(first); cancelAnimationFrame(second); clearTimeout(timer); };
   }, [api, completion, showCompletion, view?.key]);
@@ -116,9 +133,16 @@ function SessionControls({ api, c, block, openSettings, openKnowledge, sessionId
         verified.current = result.session; setView(result.session); setLoadError(''); block(sessionId, composerBlockReason(result.session, c));
         if (result.session.key !== view?.key) { setAttention(undefined); setCompletion(undefined); }
       }
-      const text = displayMessage(result.message, c, result.messageInfo) || (request.action !== 'session' ? result.session === undefined ? '' : displayMessage(result.session.message, c, result.session.messageInfo) : '');
-      if (text) setNotice({ text, failed: !result.ok || result.session?.phase === 'failed' || result.session?.phase === 'blocked' });
-      if (!result.ok && view === undefined) setLoadError(displayMessage(result.message, c, result.messageInfo));
+      if (result.ok && cancelledSync(result.session) && ['select', 'sync', 'cancel'].includes(request.action)) return;
+      const sessionAction = ['session', 'sync', 'select', 'cancel'].includes(request.action);
+      const sessionFailed = sessionAction && (result.session?.phase === 'failed' || result.session?.phase === 'blocked');
+      const failed = !result.ok || (sessionFailed && !cancelledSync(result.session));
+      const useStatus = sessionFailed || (result.ok && (request.action === 'sync' || request.action === 'select'));
+      const text = displayMessage(result.message, c, result.messageInfo) ||
+        (useStatus && result.session ? displayMessage(result.session.message, c, result.session.messageInfo) : '') ||
+        (failed ? c('操作未完成，请重试。', 'The action failed. Retry.') : '');
+      if (text) setNotice({ text, failed });
+      if (!result.ok && view === undefined) setLoadError(text);
     } catch {
       if (generation.current === token && mutation.current === version) {
         const text = c('无法确认操作结果，请重新读取状态。', 'Could not confirm the result. Reload the status.');
@@ -131,7 +155,8 @@ function SessionControls({ api, c, block, openSettings, openKnowledge, sessionId
   const configured = Boolean(selected?.agentId);
   const team = (view?.activeMode ?? selected?.mode) === 'team';
   const choices = view?.choices.filter((item) => item.enabled && item.agentId) ?? [];
-  const trouble = Boolean(loadError || view?.phase === 'failed' || view?.phase === 'blocked');
+  const cancelled = cancelledSync(view);
+  const trouble = Boolean(loadError || (view?.phase === 'failed' && !cancelled) || view?.phase === 'blocked');
   const syncing = view?.phase === 'syncing';
   const name = view?.phase === 'unbound' ? c('未启用', 'Not enabled') : view?.name || c('选择工作配置', 'Choose configuration');
   const title = c('ACN 知识', 'ACN knowledge');
@@ -147,7 +172,7 @@ function SessionControls({ api, c, block, openSettings, openKnowledge, sessionId
       <p>{c('当前会话', 'Current session')} · <strong>{name}</strong>{view?.locked && view.phase !== 'unbound' && c('（已固定）', ' (fixed)')}</p>
       {loadError && <><p role="alert">{loadError}</p><MenuItem icon="sync" disabled={busy} onClick={() => { choose({ action: 'session', sessionId }); }}>{c('重试读取状态', 'Reload status')}</MenuItem></>}
       {selected && <p>Agent ID · {selected.agentId} · {team ? c('团队', 'Team') : c('单人', 'Solo')}</p>}
-      {(trouble || syncing || view?.phase === 'unbound' || view?.configurationChanged) && view?.message && <p role={trouble ? 'alert' : 'status'}>{displayMessage(view.message, c, view.messageInfo)}</p>}
+      {!loadError && (trouble || cancelled || syncing || view?.phase === 'unbound' || view?.configurationChanged) && view?.message && <p role={trouble ? 'alert' : 'status'}>{displayMessage(view.message, c, view.messageInfo)}</p>}
       {syncing && <MenuItem icon="close" onClick={() => { choose({ action: 'cancel', sessionId }); }}>{c('取消等待', 'Cancel waiting')}</MenuItem>}
       {view && !view.locked && choices.length > 0 && <>
         {view.choices.filter((item) => item.enabled && item.agentId).map((item) => <MenuItem key={item.key} icon={view.available && view.key === item.key ? 'check' : item.mode === 'solo' ? 'user' : 'network'} role="menuitemradio" aria-checked={view.available && view.key === item.key} disabled={busy || running || syncing} onClick={() => { if (view.key === item.key && view.available) { anchor.current?.focus(); close(); } else choose({ action: 'select', sessionId, key: item.key }); }}>{configurationLabel(item.name, item.agentId)}{item.key === view.defaultConnection && <small>{c('全局默认', 'Global default')}</small>}</MenuItem>)}

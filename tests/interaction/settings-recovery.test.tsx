@@ -134,3 +134,23 @@ it('does not discard a key when the panel closes before the key store response r
   expect(reference).toBeDefined();expect(stored.has(reference ?? '')).toBe(true);
   expect(credential.mock.calls.some(([request]) => request.action === 'discard')).toBe(false);
 });
+
+it('distinguishes failure to read key status from a confirmed read-only store', async () => {
+  const { api } = mount();
+  vi.mocked(api.credential as NonNullable<InteractionApi['credential']>).mockRejectedValue(new Error('offline'));
+  fireEvent.click(await screen.findByRole('button', { name: '配置' }));
+  expect(await screen.findByText(/无法读取密钥状态/)).toBeDefined();
+  expect(screen.queryByText(/需要可写的 DSH/)).toBeNull();
+});
+it('requires both team addresses in the save handler even when native validation is bypassed', async () => {
+  const { api } = mount();
+  fireEvent.click(await screen.findByRole('button', { name: '配置' }));
+  for (const label of [zh.router, zh.maintainer]) fireEvent.change(screen.getByLabelText(label), { target: { value: '' } });
+  const button = screen.getByRole<HTMLButtonElement>('button', { name: '保存配置' });
+  fireEvent.click(button);
+  expect(api.save).not.toHaveBeenCalled();
+  if (!button.form) throw new Error('Missing configuration form');
+  fireEvent.submit(button.form);
+  expect(api.save).not.toHaveBeenCalled();
+  expect(await screen.findByText(/请填写有效的 Router 地址/)).toBeDefined();
+});

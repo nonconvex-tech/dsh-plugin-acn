@@ -44,6 +44,9 @@ export async function allActivities(knowledge: AcnKnowledge, supports: (kind: Jo
   const jobs = await new JobQueue(context).list();
   const rows: Activity[] = await Promise.all(jobs.map(async (job) => {
     const details = activityDetails(job.result);
+    const result = publicResult(job.result);
+    const unchanged = result['changed'] === false || result['applied'] === false || result['skipped'] === true ||
+      typeof result['skipped'] === 'string' || (job.kind === 'inbox' && emptyInbox(job.result));
     let reportPath: string | undefined; let phase: Activity['phase'];
     if (job.kind === 'dream') {
       const progress = await knowledge.dreamStore().progress(job.id);
@@ -62,6 +65,7 @@ export async function allActivities(knowledge: AcnKnowledge, supports: (kind: Jo
     return { id: job.id, kind: job.kind, state: inactive || job.payload['paused'] === true ? 'paused' : job.state, attempts: job.attempts, updatedAt: job.updatedAt,
       unseen: !(job.kind === 'inbox' && job.state === 'succeeded' && emptyInbox(job.result)) && presentation !== null && job.updatedAt >= presentation.baselineAt && presentation.seen[job.id] !== job.updatedAt,
       ...(job.sessionId === undefined ? {} : { sessionId: job.sessionId }), ...details,
+      ...(job.state === 'succeeded' && unchanged ? { summaryInfo: { code: 'no_changes' } } : {}),
       ...(reportPath === undefined ? {} : { reportPath }), ...(phase === undefined ? {} : { phase }),
       requiresAttention: inactive || job.state === 'failed' || job.payload['paused'] === true || details.warnings.length > 0 || details.incompleteCandidates.length > 0,
       ...(inactive ? { error: '对应后台组件未启用，请在插件管理中启用后等待任务继续。', errorInfo: { code: 'task.handler_inactive' } } : job.lastError === undefined ? {} : { error: job.lastError, errorInfo: messageInfo(job.lastError, job.lastErrorKind) }),

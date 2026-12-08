@@ -25,7 +25,9 @@ it('resolves managed references for connection checks and live clients without c
   flow.ctx.provide('credentials', provider as unknown as CredentialProvider);
   try {
     const service = new ConfigurationService(flow.ctx);
-    expect(await service.credential({ action: 'describe', reference: 'EXAMPLE_TEAM_TOKEN' })).toMatchObject({ ok: true, configured: false, writable: true });
+    const description = await service.credential({ action: 'describe', reference: 'EXAMPLE_TEAM_TOKEN' });
+    expect(description).toMatchObject({ ok: true, configured: false, writable: true, message: '' });
+    expect(description.messageInfo).toBeUndefined();
     const result = await service.credential({ action: 'store', reference: 'EXAMPLE_TEAM_TOKEN', value: first });
     expect(result).toMatchObject({ ok: true, configured: true }); expect(result.message).toContain('完成配置保存后'); expect(result.message).not.toContain('下次团队请求'); expect(JSON.stringify(result)).not.toContain(first);
     const connection = { name: '开发', agentId: 'agent-a', routerEndpoint: `${server.endpoint}/team-a`, maintainerEndpoint: `${server.endpoint}/team-a`, keyEnv: 'EXAMPLE_TEAM_TOKEN' };

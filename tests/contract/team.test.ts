@@ -9,6 +9,7 @@ import { ClaimIdSchema, AgentIdSchema } from '../../src/protocol/ids.js';
 import { DisputeSchema } from '../../src/protocol/dispute.js';
 import { PolicySchema } from '../../src/protocol/policy.js';
 import { ClaimStore } from '../../src/store/claims.js';
+import { DeliveryStatusStore } from '../../src/store/delivery-status.js';
 import { UploadStore } from '../../src/store/uploads.js';
 import { InboxStore } from '../../src/store/inbox.js';
 import { ReportedSetStore } from '../../src/store/reported-sets.js';
@@ -188,10 +189,17 @@ describe('ACN 0.3.3 live contract', () => {
     const fixture = await inboxFixture(undefined, { ...config, team: { ...config.team, maintainerEndpoint: endpoint } }); const scheduler = new UploadScheduler(fixture.knowledge, 20);
     try {
       const queue = new UploadStore(fixture.knowledge.context()); const claim = sampleClaim({ id: ClaimIdSchema.parse('claim_00000003'), created_at: new Date().toISOString() }); await new ClaimStore(fixture.knowledge.context()).write(claim); await queue.enqueue([claim], [], true);
-      scheduler.start(); await scheduler.flush(); expect((await queue.read()).claims).toHaveLength(1);
-      await proxy.close(); scheduler.kick(); await scheduler.flush(); expect((await queue.read()).claims).toHaveLength(1);
+      // 定时器可能比单次失败落盘更快，启动后等具体投递结果，避免 flush 一直等不到空闲。
+      const status = new DeliveryStatusStore(fixture.knowledge.context());
+      const issue = async () => Object.values((await status.read()).issues).find((item) => item.id === claim.id);
+      scheduler.kick(); await scheduler.flush();
+      expect(await issue()).toMatchObject({ status: 500, attempts: 1 });
+      expect((await queue.read()).claims).toHaveLength(1);
+      await proxy.close(); scheduler.start();
+      await vi.waitFor(async () => { expect((await issue())?.attempts).toBeGreaterThan(1); }, { timeout: 5000 });
+      expect((await queue.read()).claims).toHaveLength(1);
       failure = false; proxy = await teamServer(forward, port);
-      await vi.waitFor(async () => { expect((await queue.read()).claims).toEqual([]); });
+      await vi.waitFor(async () => { expect((await queue.read()).claims).toEqual([]); }, { timeout: 5000 });
       const team = fixture.knowledge.team; if (team === null) throw new Error('No team.');
       await vi.waitFor(async () => { expect((await team.router.query({ scope: claim.scope, semantic_query: null })).candidate_claims.some((item) => item.id === claim.id)).toBe(true); }, { timeout: 5000 });
     } finally { await scheduler.close(); await fixture.close(); await proxy.close(); }
