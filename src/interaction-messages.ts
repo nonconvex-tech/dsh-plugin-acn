@@ -49,6 +49,7 @@ const messages = {
   key_in_use: ['密钥已被配置或会话使用，保留现有凭据。', 'The key is in use by a configuration or session and has been retained.'],
   key_stored: ['凭据已保存到 DSH 托管存储，完成配置保存后，新启动的会话才会采用；已有会话保留原连接。', 'The new credential is stored. New sessions adopt it after the configuration saves; existing sessions retain their connection.'],
   key_failed: ['凭据操作未完成，请检查宿主凭据服务后重试。', 'The credential operation failed. Check the host credential service and retry.'],
+  no_configurations: ['暂无可用的工作配置，请在 ACN 插件设置中新建或启用一项。', 'No work configurations are available. Create or enable one in ACN settings.'],
   blank_identity: ['请从 ACN 菜单选择可用的工作配置，初始化当前空白会话。', 'Choose a work configuration from the ACN menu to initialize this blank session.'],
   bound_identity: ['工作配置已停用、缺失或 Agent ID 已改变；请在设置中恢复同一配置及原 Agent ID，或使用新会话。', 'The work configuration is disabled, missing, or its Agent ID changed. Restore the same configuration and original Agent ID, or start a new session.'],
   connection_changed: ['已保存新连接，当前会话仍使用启动时的配置。', 'The new connection is saved. This session retains its startup configuration.'],

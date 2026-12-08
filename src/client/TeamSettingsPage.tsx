@@ -16,7 +16,7 @@ import type { ConnectionCheckResult } from './ConnectionCheckDialog.js';
 import { SettingsToast } from './SettingsToast.js';
 import { KnowledgeDirectoryField } from './KnowledgeDirectoryField.js';
 import type { ConfigurationText } from './locales.js';
-import { Button, Modal, Row, Select, Tabs, inputStyle, muted } from './interaction-ui.js';
+import { Button, Modal, Row, Select, Tabs, configurationLabel, inputStyle, muted } from './interaction-ui.js';
 export interface InteractionApi extends ConfigurationApi { interact: (request: InteractionRequest, signal?: AbortSignal) => Promise<InteractionResult>; credential?: (request: CredentialRequest, signal?: AbortSignal) => Promise<CredentialResult>; pickDirectory?: () => Promise<string | null> }
 export type SettingsTab = 'upstreams' | 'knowledge' | 'preferences';
 export interface TeamSettingsProps { api: InteractionApi; t: (key: ConfigurationText) => string; openKnowledge: (key: string) => void; initialTab?: SettingsTab; openPlugins?: (() => void) | undefined }
@@ -37,7 +37,7 @@ export function TeamSettingsPage({ api, t, openKnowledge, initialTab = 'upstream
   const [conflict, setConflict] = useState(false);
   const [message, setMessage] = useState(''); const [error, setError] = useState(false);
   const [notice, setNotice] = useState<{ id: number; text: string }>(); const noticeSequence = useRef(0);
-  const [defaultConfirm, setDefaultConfirm] = useState<{ from: string; to: string }>();
+  const [confirmation, setConfirmation] = useState<{ kind: 'default'; from: string; to: string } | { kind: 'delete'; key: string }>();
   const confirmedSaveRejection = useRef(false); const stagedReference = useRef<string>();
   useEffect(() => { const previous = stagedReference.current; stagedReference.current = editor?.pendingReference; if (previous && previous !== editor?.pendingReference) void api.credential?.({ action: 'discard', reference: previous }).catch(() => undefined); }, [api, editor?.pendingReference]);
   // 关闭面板不会取消已提交的异步保存；卸载时保留暂存引用，避免先删除再落盘。
@@ -48,16 +48,17 @@ export function TeamSettingsPage({ api, t, openKnowledge, initialTab = 'upstream
   const checkInput = editor === undefined ? undefined : JSON.stringify([editor.value.agentId, editor.team, editor.value.routerEndpoint, editor.value.maintainerEndpoint, editor.value.timeoutMs, editor.value.keyEnv, editor.secret, editor.removeSecret]);
   useEffect(() => { if (checkInput !== undefined) { setCheckResult(undefined); setMessage(''); setError(false); setNotice(undefined); } }, [checkInput]);
   useEffect(() => { const controller = new AbortController(); void api.read(controller.signal).then((value) => { if (!controller.signal.aborted) { setSnapshot(value); setHome(value.values.home); } }, () => { if (!controller.signal.aborted) { setMessage(t('errorLoad')); setError(true); } }); return () => { controller.abort(); probe.current?.abort(); }; }, [api, t]);
-  async function persist(values: ConfigurationValues, keyStaged = false): Promise<boolean> {
+  async function persist(values: ConfigurationValues, operation: 'save' | 'credential' | 'delete' = 'save'): Promise<boolean> {
     if (snapshot === undefined) return false;
     setBusy(true); confirmedSaveRejection.current = false;
     try {
       // 首次建身份前也能保存知识目录和模型，避免必须先向默认目录写入数据。
       const next = values.upstreams === undefined && values.agentId === '' && (values.connections?.length ?? 0) === 0 ? { ...values, upstreams: {}, upstream: '' } : values;
       const result = await api.save({ revision: snapshot.revision, values: next });
-      if (!result.ok) { confirmedSaveRejection.current = ['busy', 'conflict', 'invalid', 'unavailable'].includes(result.code); setConflict(['conflict', 'persistence', 'inactive'].includes(result.code)); const keyMessage = keyStaged && confirmedSaveRejection.current ? c('本次密钥替换尚未生效，输入已保留。', 'The key replacement has not taken effect; your input is retained. ') : ''; feedback(keyMessage + t(result.code === 'inactive' ? 'activation' : result.code) + (result.code === 'invalid' ? '\n' + result.fields.map((field) => configurationFieldError(field, c)).join('\n') : ''), true); return false; }
+      if (!result.ok) { confirmedSaveRejection.current = ['busy', 'conflict', 'invalid', 'unavailable'].includes(result.code); setConflict(['conflict', 'persistence', 'inactive'].includes(result.code)); const keyMessage = operation === 'credential' && confirmedSaveRejection.current ? c('本次密钥替换尚未生效，输入已保留。', 'The key replacement has not taken effect; your input is retained. ') : ''; feedback(keyMessage + t(result.code === 'inactive' ? 'activation' : result.code) + (result.code === 'invalid' ? '\n' + result.fields.map((field) => configurationFieldError(field, c)).join('\n') : ''), true); return false; }
       setConflict(false); setSnapshot(result.snapshot); setHome((draft) => draft === snapshot.values.home || draft === values.home ? result.snapshot.values.home : draft);
-      feedback(keyStaged ? c('配置与团队鉴权密钥已保存。', 'Configuration and team authentication key saved.') : c('已保存。', 'Saved.')); return true;
+      if (editor?.existing && result.snapshot.values.home !== snapshot.values.home) setEditor(undefined);
+      feedback(operation === 'delete' ? c('已删除配置。', 'Configuration deleted.') : operation === 'credential' ? c('配置与团队鉴权密钥已保存。', 'Configuration and team authentication key saved.') : c('已保存。', 'Saved.')); return true;
     } catch { setConflict(true); feedback(t('errorTransport'), true); return false; } finally { setBusy(false); }
   }
   async function retryLoad() {
@@ -70,6 +71,11 @@ export function TeamSettingsPage({ api, t, openKnowledge, initialTab = 'upstream
     setBusy(true);
     try {
       const current = await api.read(); const remote = settingsUpstreams(current.values);
+      if (editor?.existing && (current.values.home !== snapshot.values.home || remote[editor.key] === undefined)) {
+        setSnapshot(current); setHome(current.values.home); setEditor(undefined); setCheckResult(undefined); setConflict(false);
+        feedback(c('当前知识目录中已找不到原配置，已返回工作配置列表。', 'The original configuration is no longer available in this library. Returned to the configuration list.'));
+        return;
+      }
       const occupied = editor !== undefined && !editor.existing && editor.base !== undefined && remote[editor.key] !== undefined && JSON.stringify(remote[editor.key]) !== JSON.stringify(editor.base);
       if (editor?.base !== undefined && remote[editor.key] !== undefined && (editor.existing || JSON.stringify(remote[editor.key]) === JSON.stringify(editor.base))) {
         const latest = remote[editor.key];
@@ -112,6 +118,25 @@ export function TeamSettingsPage({ api, t, openKnowledge, initialTab = 'upstream
   const withProfiles = (next: Record<string, Upstream>, upstream = defaultKey): ConfigurationValues => ({ ...values, upstreams: next, upstream });
   const cancelEditor = () => { probe.current?.abort(); setEditor(undefined); setCheckResult(undefined); feedback(''); };
   const add = () => { setEditor({ key: '', existing: false, team: true, defaultChoice: Object.keys(profiles).length === 0, secret: '', removeSecret: false, credentialIdentity: '', reference: newCredentialReference(), value: { name: '', agentId: '', enabled: true, routerEndpoint: '', maintainerEndpoint: '', keyEnv: '', timeoutMs: snapshot?.values.timeoutMs ?? 15000 } }); setCheckResult(undefined); feedback(''); };
+  function cancelConfirmation() {
+    if (confirmation?.kind === 'default') setEditor((draft) => draft && { ...draft, defaultChoice: false });
+    setConfirmation(undefined);
+  }
+  async function deleteProfile(key: string) {
+    if (disabled || !editor?.existing || editor.key !== key || !Object.hasOwn(profiles, key)) return;
+    // 只提交已保存配置的差集，忽略表单中的名称、默认开关和密钥草稿。
+    const remaining = { ...profiles };
+    delete remaining[key];
+    const next = withProfiles(remaining, key === defaultKey ? '' : defaultKey);
+    if (values.upstreams === undefined) {
+      // 旧入口的其余配置已完整转入 upstreams，移除重复的连接和凭据引用。
+      Object.assign(next, { agentId: '', connections: [], defaultConnection: '', mode: 'solo', routerEndpoint: '', maintainerEndpoint: '', keyEnv: '' });
+    }
+    if (await persist(next, 'delete')) {
+      setEditor(undefined);
+      setCheckResult(undefined);
+    }
+  }
   async function saveProfile(confirmedDefault = false) {
     if (editor === undefined) return;
     if (identityCredentialMismatch) { feedback(c('Agent ID 已改变，请填写新身份的团队鉴权密钥，或明确移除密钥绑定后保存。', 'The Agent ID changed. Enter the new identity’s team key, or explicitly remove the key binding before saving.'), true); return; }
@@ -124,7 +149,7 @@ export function TeamSettingsPage({ api, t, openKnowledge, initialTab = 'upstream
     if (!UpstreamNameSchema.safeParse(key).success) { feedback(configurationFieldError('key', c), true); return; }
     if (!editor.existing && profiles[key] !== undefined) { feedback(c('配置标识已被使用，请更换后保存。', 'This configuration key is already in use. Choose another key.'), true); return; }
     const nextDefault = parsed.data.enabled && editor.defaultChoice ? key : defaultKey === key ? '' : defaultKey;
-    if (nextDefault && defaultKey && nextDefault !== defaultKey && !confirmedDefault) { setDefaultConfirm({ from: profiles[defaultKey]?.name || defaultKey, to: parsed.data.name || key }); return; }
+    if (nextDefault && defaultKey && nextDefault !== defaultKey && !confirmedDefault) { setConfirmation({ kind: 'default', from: profiles[defaultKey]?.name || defaultKey, to: parsed.data.name || key }); return; }
     const submitted = { ...editor, key, base: editor.base ?? parsed.data };
     setEditor(submitted);
     let staged = ''; let saved = false;
@@ -139,7 +164,7 @@ export function TeamSettingsPage({ api, t, openKnowledge, initialTab = 'upstream
         if (!result.ok) { feedback(displayMessage(result.message, c, result.messageInfo), true); return; }
         staged = reference;
       }
-      saved = await persist(withProfiles({ ...profiles, [key]: parsed.data }, nextDefault), Boolean(staged));
+      saved = await persist(withProfiles({ ...profiles, [key]: parsed.data }, nextDefault), staged ? 'credential' : 'save');
       if (saved) { setEditor(undefined); setCheckResult(undefined); setCredentialRefresh((value) => value + 1); }
     } catch { feedback(c('无法确认密钥保存结果，配置未更新；请重新检查后保存。', 'Could not confirm the key save; configuration was not updated. Check and save again.'), true); }
     finally {
@@ -177,7 +202,28 @@ export function TeamSettingsPage({ api, t, openKnowledge, initialTab = 'upstream
   const changingTeam = editor?.existing && original !== undefined && original.agentId === editor.value.agentId && Boolean(original.routerEndpoint) && (original.routerEndpoint !== (editor.team ? editor.value.routerEndpoint : '') || original.maintainerEndpoint !== (editor.team ? editor.value.maintainerEndpoint : ''));
   const pendingCount = editor === undefined ? 0 : snapshot.upstreamPending?.[editor.key];
   const pendingText = pendingCount === null ? c('待投数量读取失败，请检查本地队列。', 'The pending count is unavailable. Check the local queue.') : c(`当前有 ${pendingCount ?? 0} 项团队待投记录。`, `There are ${pendingCount ?? 0} pending team records.`);
-  return <div className="acn-page acn-settings-page">{checkResult && <ConnectionCheckDialog result={checkResult} close={() => { setCheckResult(undefined); }} c={c} />}{notice && <SettingsToast key={notice.id} text={notice.text} />}{defaultConfirm && <Modal compact title={c('更改默认配置', 'Change default configuration')} closeLabel={c('关闭确认框', 'Close confirmation')} close={() => { setDefaultConfirm(undefined); setEditor((draft) => draft === undefined ? undefined : { ...draft, defaultChoice: false }); }}><p className="acn-confirm-message">{c('确认将默认配置从', 'Change the default configuration from')} <strong>{defaultConfirm.from}</strong> {c('修改为', 'to')} <strong>{defaultConfirm.to}</strong>{c('？', '?')}</p><div className="acn-confirm-actions"><Button onClick={() => { setDefaultConfirm(undefined); setEditor((draft) => draft === undefined ? undefined : { ...draft, defaultChoice: false }); }}>{c('取消', 'Cancel')}</Button><Button primary onClick={() => { setDefaultConfirm(undefined); void saveProfile(true); }}>{c('确认', 'Confirm')}</Button></div></Modal>}{!snapshot.active && <div role="status"><p>{c('ACN 知识组件未启用。聊天可继续，启用后会自动恢复状态读取。', 'The ACN knowledge component is inactive. Chat remains available; status refresh resumes when enabled.')}</p>{openPlugins ? <Button onClick={openPlugins}>{c('前往插件管理', 'Open plugin manager')}</Button> : <p style={muted}>{c('打开 DSH「插件 → ACN记忆框架」，启用知识组件。', 'Open DSH Plugins → agent-claim-network and enable the knowledge component.')}</p>}</div>}<Tabs<SettingsTab> label={c('ACN 插件设置', 'ACN settings')} value={tab} disabled={disabled} choices={[
+  return <div className="acn-page acn-settings-page">{checkResult && <ConnectionCheckDialog result={checkResult} close={() => { setCheckResult(undefined); }} c={c} />}{notice && <SettingsToast key={notice.id} text={notice.text} />}
+    {confirmation && <Modal compact
+      title={confirmation.kind === 'delete' ? c('删除配置', 'Delete configuration') : c('更改默认配置', 'Change default configuration')}
+      closeLabel={c('关闭确认框', 'Close confirmation')} close={cancelConfirmation}>
+      {confirmation.kind === 'delete' && original ? <>
+        <p className="acn-confirm-message">{c('确认删除工作配置「', 'Delete the configuration “')}<strong>{configurationLabel(original.name || confirmation.key, original.agentId)}</strong>{c('」吗？', '”?')}</p>
+        <p className="acn-confirm-note">
+          {confirmation.key === defaultKey && c('默认配置将清空。', 'This will clear the default. ')}
+          {c('关联会话暂停，本地知识和会话记录保留。', 'Linked sessions will pause. Local knowledge and chat history will be kept.')}
+          {pendingCount !== undefined && pendingCount !== 0 && <> {pendingText}</>}
+        </p>
+      </> : confirmation.kind === 'default' && <p className="acn-confirm-message">{c('确认将默认配置从', 'Change the default configuration from')} <strong>{confirmation.from}</strong> {c('修改为', 'to')} <strong>{confirmation.to}</strong>{c('？', '?')}</p>}
+      <div className="acn-confirm-actions">
+        <Button onClick={cancelConfirmation}>{c('取消', 'Cancel')}</Button>
+        <Button primary className={confirmation.kind === 'delete' ? 'acn-danger' : ''} disabled={disabled} onClick={() => {
+          setConfirmation(undefined);
+          if (confirmation.kind === 'delete') void deleteProfile(confirmation.key);
+          else void saveProfile(true);
+        }}>{c('确认', 'Confirm')}</Button>
+      </div>
+    </Modal>}
+    {!snapshot.active && <div role="status"><p>{c('ACN 知识组件未启用。聊天可继续，启用后会自动恢复状态读取。', 'The ACN knowledge component is inactive. Chat remains available; status refresh resumes when enabled.')}</p>{openPlugins ? <Button onClick={openPlugins}>{c('前往插件管理', 'Open plugin manager')}</Button> : <p style={muted}>{c('打开 DSH「插件 → ACN记忆框架」，启用知识组件。', 'Open DSH Plugins → agent-claim-network and enable the knowledge component.')}</p>}</div>}<Tabs<SettingsTab> label={c('ACN 插件设置', 'ACN settings')} value={tab} disabled={disabled} choices={[
     ['upstreams', c('工作配置', 'Work configurations')], ['knowledge', c('知识与模型', 'Knowledge and model')], ['preferences', c('偏好', 'Preferences')],
   ]} change={(next) => { setTab(next); feedback(''); }}>
     {message && (tab !== 'upstreams' || editor === undefined) && <p role={error ? 'alert' : 'status'} className={`acn-feedback ${error ? 'is-error' : ''}`}>{message}</p>}
@@ -206,7 +252,11 @@ export function TeamSettingsPage({ api, t, openKnowledge, initialTab = 'upstream
         {editor.connectionConflict && <div role="alert"><p>{c('团队连接在另一窗口也有修改。Agent ID、地址和密钥不会混合，请选择一整份连接后再保存。', 'Both windows changed the team connection. Agent IDs, URLs and keys will not be mixed. Choose one complete connection before saving.')}</p><p>{c('已保存连接', 'Saved connection')}: {editor.connectionConflict.routerEndpoint || c('单人模式', 'Solo')} · {editor.connectionConflict.maintainerEndpoint}</p><Button onClick={() => { const next = { ...editor }; delete next.connectionConflict; setEditor(next); }}>{c('保留我的团队连接', 'Keep my team connection')}</Button><Button onClick={() => { const remote = editor.connectionConflict; if (!remote) return; const next = { ...editor, value: { ...editor.value, agentId: remote.agentId, routerEndpoint: remote.routerEndpoint, maintainerEndpoint: remote.maintainerEndpoint, keyEnv: remote.keyEnv }, team: Boolean(remote.routerEndpoint), secret: '', removeSecret: false, reference: remote.keyEnv || newCredentialReference(), credentialIdentity: remote.agentId }; delete next.connectionConflict; delete next.pendingReference; delete next.pendingValue; setEditor(next); }}>{c('采用已保存的团队连接', 'Use the saved team connection')}</Button></div>}
         {editor.team && <>{guide}<div className="acn-connection-fields">{([['routerEndpoint', t('router')], ['maintainerEndpoint', t('maintainer')]] as const).map(([field, label]) => <label key={field} className="acn-field">{label}<input style={inputStyle} required type="url" autoComplete="off" disabled={disabled} value={editor.value[field]} onChange={(event) => { setEditor({ ...editor, value: { ...editor.value, [field]: event.target.value } }); setCheckResult(undefined); }} /></label>)}<label className="acn-field">{t('timeout')}<input type="number" min="1" style={inputStyle} value={editor.value.timeoutMs} disabled={disabled} onChange={(event) => { setEditor({ ...editor, value: { ...editor.value, timeoutMs: Number(event.target.value) } }); }} /></label></div><TeamCredentialField reference={editor.reference} api={api.credential} c={c} disabled={disabled} value={editor.secret} refresh={credentialRefresh} removed={editor.removeSecret} bound={editor.value.keyEnv !== ''} remove={() => { setEditor({ ...editor, secret: '', removeSecret: !editor.removeSecret }); setCheckResult(undefined); }} change={(secret) => { setEditor({ ...editor, secret, removeSecret: false }); setCheckResult(undefined); }} /><p style={muted}>{c('单人期间的历史 Claim 可继续本地使用，接入团队后不会整库补传。', 'Solo claims remain available locally and are not automatically uploaded when joining.')}</p></>}
         {changingTeam && <p role="status">{c('修改地址会沿用当前知识库。', 'Changing URLs keeps this knowledge store.')}{pendingText}{c('新配置启动后，符合重试条件的记录可能发往新地址。需要隔离团队时请新建工作配置。', 'Eligible pending records may be sent to the new URLs after activation. Create another configuration to isolate teams.')}</p>}
-        <div className="acn-actions">{editor.team && <Button disabled={disabled} onClick={() => { void checkProfile(); }}>{probing ? c('正在检查…', 'Checking…') : c('检查连接', 'Check connection')}</Button>}<Button primary disabled={disabled || Boolean(editor.connectionConflict) || identityCredentialMismatch} type="submit">{c('保存配置', 'Save configuration')}</Button><Button disabled={busy} onClick={cancelEditor}>{c('取消编辑', 'Cancel editing')}</Button></div>
+        <div className="acn-actions">
+          {editor.team && <Button disabled={disabled} onClick={() => { void checkProfile(); }}>{probing ? c('正在检查…', 'Checking…') : c('检查连接', 'Check connection')}</Button>}
+          <Button primary disabled={disabled || Boolean(editor.connectionConflict) || identityCredentialMismatch} type="submit">{c('保存配置', 'Save configuration')}</Button>
+          {editor.existing && original && <Button primary className="acn-danger" disabled={disabled} onClick={() => { setConfirmation({ kind: 'delete', key: editor.key }); }}>{c('删除配置', 'Delete configuration')}</Button>}
+        </div>
         {message && <p role={error ? 'alert' : 'status'} style={muted}>{message}</p>}
 
       </form>}
@@ -217,7 +267,7 @@ export function TeamSettingsPage({ api, t, openKnowledge, initialTab = 'upstream
     </>}
     {tab === 'preferences' && <><div className="acn-setting-group">
       <Row title={c('显示知识处理结果', 'Show knowledge results')} description={c('在来源会话显示任务完成或失败的短暂提示。关闭后仍可在「知识与活动」查看。', 'Briefly show task completion or failure in its source session. Results remain in Knowledge and activity when disabled.')}><input type="checkbox" role="switch" aria-label={c('显示知识处理结果', 'Show knowledge results')} disabled={disabled} checked={values.showCompletion !== false} onChange={(event) => { void persist({ ...values, showCompletion: event.target.checked }); }} /></Row>
-      </div>{editor !== undefined && <p className="acn-help">{c('有未保存的工作配置，请先返回工作配置保存或取消，再调整高级参数。', 'Save or cancel the work-configuration draft before editing advanced parameters.')}</p>}<AdvancedPreferences value={values.advanced ?? advancedConfiguration({})} busy={disabled || editor !== undefined} c={c} save={(advanced) => persist({ ...values, advanced })} /></>}
+      </div>{editor !== undefined && <p className="acn-help">{c('请先保存工作配置或返回配置列表，再调整高级参数。', 'Save the configuration or return to the list before editing advanced parameters.')}</p>}<AdvancedPreferences value={values.advanced ?? advancedConfiguration({})} busy={disabled || editor !== undefined} c={c} save={(advanced) => persist({ ...values, advanced })} /></>}
     {probing && <Button onClick={() => { probe.current?.abort(); setProbing(false); feedback(c('已取消检查。', 'Check cancelled.')); }}>{c('取消检查', 'Cancel check')}</Button>}
   </Tabs></div>;
 }

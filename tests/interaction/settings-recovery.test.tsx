@@ -21,7 +21,7 @@ it.each([true, false])('cancels unsaved edits and then saves enabled=%s explicit
   fireEvent.change(screen.getByLabelText(zh.router), { target: { value: 'https://draft.example.org' } });
   fireEvent.change(await screen.findByLabelText('团队鉴权密钥'), { target: { value: crypto.randomUUID() } });
   expect(screen.queryByRole('button', { name: /^(停用|启用)/ })).toBeNull();expect(api.save).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button', { name: '取消编辑' }));
+  fireEvent.click(screen.getByRole('button', { name: '返回工作配置' }));
   fireEvent.click(await screen.findByRole('button', { name: '配置' })); fireEvent.click(screen.getByRole('switch', { name: '启用此配置' })); fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
   await waitFor(() => { expect(api.save).toHaveBeenCalledTimes(1); });
   expect(vi.mocked(api.save).mock.calls[0]?.[0].values.upstreams?.['coding']).toMatchObject({ ...item, enabled: !enabled });

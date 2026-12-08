@@ -157,7 +157,7 @@ function SessionControls({ api, c, block, openSettings, openKnowledge, sessionId
       {configured && <MenuItem icon="book" onClick={() => { finishMenu(() => { openKnowledge(view?.key ?? 'personal', pending > 0); }); }}>{c('知识与活动', 'Knowledge and activity')}{pending > 0 && <small>{pending} {c('项待处理', 'need attention')}</small>}</MenuItem>}
       {configured && view?.available && <MenuItem icon="recap" disabled={busy || running || syncing || view.needsPreparation} onClick={() => { choose({ action: 'recap', sessionId }); }}>{c('复盘本次会话', 'Recap session')}</MenuItem>}
       {team && view?.available && !syncing && <MenuItem icon="sync" disabled={busy || running} onClick={() => { choose({ action: 'sync', sessionId }); }}>{view.phase === 'failed' ? c('重试同步', 'Retry sync') : c('同步收件', 'Sync Inbox')}</MenuItem>}
-      {!configured && !team && !loadError && view && !view.locked && choices.length === 0 && <p>{c('在插件设置中新建工作配置，填写 Agent ID 后即可使用。', 'Create a work configuration with an Agent ID in ACN settings.')}</p>}
+      {!configured && !team && !loadError && view && view.phase !== 'blocked' && !view.locked && choices.length === 0 && <p>{c('在插件设置中新建工作配置，填写 Agent ID 后即可使用。', 'Create a work configuration with an Agent ID in ACN settings.')}</p>}
       <hr className="acn-separator" /><MenuItem icon="settings" onClick={() => { finishMenu(() => { openSettings(team && trouble ? 'upstreams' : undefined); }); }}>{settingsLabel}</MenuItem>
     </ComposerMenu>}
     {notice && !suppressed && <Notice c={c} failed={notice.failed} close={() => { setNotice(undefined); }}>{notice.text}</Notice>}

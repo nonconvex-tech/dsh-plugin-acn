@@ -180,18 +180,23 @@ export class RuntimePool {
     const key = unbound ? '' : this.key(header);
     const active = unbound ? undefined : this.forSession(header); const current = this.config(key);
     const configurationChanged = active !== undefined && current !== undefined && JSON.stringify(active.team) !== JSON.stringify(current.team);
+    const choices = this.choices();
+    const locked = this.selectionLocked(header, events);
     let message = state?.message ?? '';
-    if (unbound) message = this.selectionLocked(header, events) ? unboundSession : '本会话尚未启用 ACN，可直接聊天，或在首条消息前选择工作配置。';
-    else if (!available) message = !this.selectionLocked(header, events) ? '请从 ACN 菜单选择可用的工作配置，初始化当前空白会话。' : '工作配置已停用、缺失或 Agent ID 已改变；请在设置中恢复同一配置及原 Agent ID，或使用新会话。';
-    else if (configurationChanged && message === '') message = '已保存新连接，当前会话仍使用启动时的配置。';
+    if (unbound) message = locked ? unboundSession : '本会话尚未启用 ACN，可直接聊天，或在首条消息前选择工作配置。';
+    else if (!available) {
+      if (locked) message = '工作配置已停用、缺失或 Agent ID 已改变；请在设置中恢复同一配置及原 Agent ID，或使用新会话。';
+      else if (choices.some((item) => item.enabled && item.agentId)) message = '请从 ACN 菜单选择可用的工作配置，初始化当前空白会话。';
+      else message = '暂无可用的工作配置，请在 ACN 插件设置中新建或启用一项。';
+    } else if (configurationChanged && message === '') message = '已保存新连接，当前会话仍使用启动时的配置。';
     else if (message === '' && this.selected(header)?.prepared === false) message = '上次同步未完成，可继续本地工作或重试同步。';
     return {
-      sessionId: header.id, key, name: this.choices().find((item) => item.key === key)?.name ?? '选择工作配置',
+      sessionId: header.id, key, name: choices.find((item) => item.key === key)?.name ?? '选择工作配置',
       activeMode: active?.team.routerEndpoint ? 'team' : 'solo', configurationChanged, available,
-      locked: this.selectionLocked(header, events),
+      locked,
       explicitSelection: this.selected(header) !== undefined, needsPreparation: this.syncTasks.has(header.id),
       phase: unbound ? 'unbound' : !available ? 'blocked' : this.syncTasks.has(header.id) ? 'syncing' : state?.phase ?? (this.selected(header)?.prepared === false ? 'failed' : 'ready'), message,
-      choices: this.choices(), defaultConnection: this.defaultFor(),
+      choices, defaultConnection: this.defaultFor(),
       showCompletion: this.base.config.showCompletion,
     };
   }

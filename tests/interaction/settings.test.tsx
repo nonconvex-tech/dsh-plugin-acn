@@ -34,6 +34,16 @@ describe('upstream settings', () => {
     cleanup(); render(<KnowledgePanel api={api} initialKey="agent-a" c={c} />);
     await waitFor(() => { expect(screen.getByRole('combobox', { name: '知识身份' }).querySelector('option[value="agent-a"]')?.textContent).toBe('agent-a'); });
   });
+  it('clears the legacy connection fields when removing a standalone configuration', async () => {
+    const values = configurationValues({ agentId: 'agent-a', team: { routerEndpoint: 'https://router.example.org', maintainerEndpoint: 'https://maintainer.example.org', keyEnv: 'EXAMPLE_TEAM_TOKEN' } });
+    const { api } = setup({ ...snapshot, values }, (key) => en[key]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete configuration' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    await screen.findByText('Configuration deleted.');
+    expect(vi.mocked(api.save).mock.calls[0]?.[0].values).toMatchObject({ upstreams: {}, upstream: '', agentId: '', connections: [], keyEnv: '', routerEndpoint: '', maintainerEndpoint: '' });
+    expect(screen.queryByRole('button', { name: 'Configure' })).toBeNull();
+  });
   it('shows a unified configuration entry and browsing never synchronizes', async () => {
     const { api, open } = setup();
     expect((await screen.findByRole('tab', { name: '工作配置' })).getAttribute('aria-selected')).toBe('true');
@@ -105,13 +115,13 @@ describe('upstream settings', () => {
     expect(vi.mocked(api.save).mock.calls[0]?.[0].values.upstreams?.['coding']).toMatchObject({ agentId: 'agent-a', routerEndpoint: 'https://router.example.org', maintainerEndpoint: 'https://maintainer.example.org', keyEnv: 'EXAMPLE_TEAM_TOKEN' });
     expect(api.interact).not.toHaveBeenCalled();
   });
-  it('keeps a draft across unrelated preference saves and discards it on cancel', async () => {
+  it('keeps a draft across unrelated preference saves and discards it on navigating back', async () => {
     const { api } = setup(); fireEvent.click(await screen.findByRole('button', { name: '配置' }));
     fireEvent.change(screen.getByLabelText('Agent ID'), { target: { value: 'draft-agent' } });
     fireEvent.click(screen.getByRole('tab', { name: '偏好' })); fireEvent.click(screen.getByRole('switch', { name: '显示知识处理结果' }));
     await waitFor(() => { expect(api.save).toHaveBeenCalled(); }); expect(vi.mocked(api.save).mock.calls[0]?.[0].values.upstreams?.['coding']?.agentId).toBe('agent-a');
     fireEvent.click(screen.getByRole('tab', { name: '工作配置' })); expect(screen.getByLabelText<HTMLInputElement>('Agent ID').value).toBe('draft-agent');
-    fireEvent.click(screen.getByRole('button', { name: '取消编辑' }));
+    fireEvent.click(screen.getByRole('button', { name: '返回工作配置' }));
     fireEvent.click(screen.getByRole('button', { name: '配置' })); expect(screen.getByLabelText<HTMLInputElement>('Agent ID').value).toBe('agent-a');
   });
   it('shows the pending-record consequence when changing team addresses', async () => {

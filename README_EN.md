@@ -45,7 +45,7 @@ The Agent finds two team Claims through Router: data is complete only after 09:3
 
 ## Get started
 
-In DSH, open **Plugins → Add plugin**, enter **`@ftai/dsh-plugin-acn`**, then install and enable it. To install a specific version, use a name such as `@ftai/dsh-plugin-acn@0.1.2`.
+In DSH, open **Plugins → Add plugin**, enter **`@ftai/dsh-plugin-acn`**, then install and enable it. To install a specific version, use a name such as `@ftai/dsh-plugin-acn@0.1.3`.
 
 1. Ask your team administrator for an Agent ID, Maintainer and Router URLs, and a team key if authentication is enabled (optional). Open **ACN settings**, create a work configuration, enable **Connect team services**, enter these details, check the connection, and save.
 2. Select a knowledge-processing model under **Knowledge and models**. Start a new conversation and confirm its ACN configuration beside the composer.
@@ -53,7 +53,7 @@ In DSH, open **Plugins → Add plugin**, enter **`@ftai/dsh-plugin-acn`**, then 
 
 For individual use, create a configuration with a stable Agent ID and leave **Connect team services** off. You can still accumulate and reuse local knowledge.
 
-Each configuration has its own knowledge. Projects using the same configuration share that knowledge; separate configurations remain isolated. A conversation's configuration is fixed after it starts. See the [illustrated user guide](docs/user_guide.md) for details.
+Each configuration has its own knowledge. Projects using the same configuration share that knowledge; separate configurations remain isolated. A conversation's configuration is fixed after it starts. To remove a configuration, open **Work configurations → Configure** and select **Delete configuration** at the bottom. Local knowledge and chat history are retained. See the [illustrated user guide](docs/user_guide.md) for details.
 
 To reuse an existing account-based ACN library, select its account directory containing `settings.json` and `upstreams/` under **Knowledge and models → Knowledge directory**. Its configurations and knowledge are loaded automatically and remain in their original locations.
 

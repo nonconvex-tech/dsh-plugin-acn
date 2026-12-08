@@ -32,6 +32,74 @@ it('keeps only browse and configure actions in rows and confirms replacement bef
   await screen.findByRole('button', { name: '新建工作配置' }); expect(screen.getAllByText('默认')).toHaveLength(1);
   const next = screen.getByText('Second', { selector: 'strong' }).closest<HTMLElement>('.acn-row'); if (!next) throw new Error('Expected configuration row.'); expect(within(next).getByText('默认')).toBeDefined();
 });
+it('cancels deletion without changing the draft and deletes only the saved team profile on confirmation', async () => {
+  const api = mount();
+  const row = (await screen.findByText('Second', { selector: 'strong' })).closest<HTMLElement>('.acn-row');
+  if (!row) throw new Error('Expected configuration row.');
+  fireEvent.click(within(row).getByRole('button', { name: '配置' }));
+  expect(screen.queryByRole('button', { name: '取消编辑' })).toBeNull();
+  fireEvent.change(screen.getByLabelText('显示名称（可选）'), { target: { value: 'Draft' } });
+  fireEvent.change(screen.getByLabelText(zh.router), { target: { value: '' } });
+  fireEvent.click(screen.getByRole('switch', { name: '设为默认' }));
+  const remove = screen.getByRole('button', { name: '删除配置' });
+  fireEvent.click(remove);
+  const dialog = screen.getByRole('dialog', { name: '删除配置' });
+  expect(dialog.textContent).toContain('Second · agent-b');
+  expect(dialog.textContent).not.toContain('Draft');
+  fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.getByLabelText<HTMLInputElement>('显示名称（可选）').value).toBe('Draft');
+  expect(screen.getByRole<HTMLInputElement>('switch', { name: '设为默认' }).checked).toBe(true);
+  fireEvent.click(remove);
+  fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(api.save).not.toHaveBeenCalled();
+  fireEvent.click(remove);
+  fireEvent.click(screen.getByRole('button', { name: '确认' }));
+  await screen.findByText('已删除配置。');
+  expect(api.save).toHaveBeenCalledTimes(1);
+  expect(api.save).toHaveBeenCalledWith({ revision: snapshot.revision, values: { ...snapshot.values, upstreams: { first: snapshot.values.upstreams?.['first'] } } });
+  expect(screen.queryByText('Second')).toBeNull();
+  expect(screen.getByText('默认')).toBeDefined();
+  expect(api.interact).not.toHaveBeenCalled();
+});
+
+it('clears a deleted default, permits an empty list, and never offers deletion for a new draft', async () => {
+  const api = mount();
+  for (const name of ['First', 'Second']) {
+    const row = (await screen.findByText(name, { selector: 'strong' })).closest<HTMLElement>('.acn-row');
+    if (!row) throw new Error('Expected configuration row.');
+    fireEvent.click(within(row).getByRole('button', { name: '配置' }));
+    fireEvent.click(screen.getByRole('button', { name: '删除配置' }));
+    expect(screen.getByRole('dialog').textContent?.includes('默认配置将清空')).toBe(name === 'First');
+    fireEvent.click(screen.getByRole('button', { name: '确认' }));
+    await screen.findByRole('button', { name: '新建工作配置' });
+    expect(screen.queryByText('默认')).toBeNull();
+  }
+  expect(vi.mocked(api.save).mock.calls[1]?.[0]).toEqual({ revision: 'saved', values: { ...snapshot.values, upstream: '', upstreams: {} } });
+  expect(screen.queryByRole('button', { name: '配置' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '新建工作配置' }));
+  expect(screen.queryByRole('button', { name: '删除配置' })).toBeNull();
+  expect(screen.getByRole<HTMLInputElement>('switch', { name: '设为默认' }).checked).toBe(true);
+});
+
+it('keeps a failed deletion editable and does not resurrect a configuration removed in another window', async () => {
+  const api = mount();
+  vi.mocked(api.save).mockResolvedValueOnce({ ok: false, code: 'conflict', fields: [] });
+  vi.mocked(api.read).mockResolvedValueOnce({ ...snapshot, revision: 'remote', values: configurationValues({ upstreams: {} }) });
+  const row = (await screen.findByText('First', { selector: 'strong' })).closest<HTMLElement>('.acn-row');
+  if (!row) throw new Error('Expected configuration row.');
+  fireEvent.click(within(row).getByRole('button', { name: '配置' }));
+  fireEvent.click(screen.getByRole('button', { name: '删除配置' }));
+  fireEvent.click(screen.getByRole('button', { name: '确认' }));
+  await screen.findByText(zh.conflict);
+  expect(screen.getByLabelText<HTMLInputElement>('Agent ID').value).toBe('agent-a');
+  fireEvent.click(screen.getByRole('button', { name: '刷新并保留草稿' }));
+  await screen.findByRole('button', { name: '新建工作配置' });
+  expect(screen.queryByRole('button', { name: '保存配置' })).toBeNull();
+  expect(api.save).toHaveBeenCalledTimes(1);
+});
+
 it('selects and opens the draft directory without saving it, and preserves it when picking is cancelled', async () => {
   const api = mount('knowledge'); const selected = String.raw`\\server\share\Team Knowledge\知识`;
   if (!api.pickDirectory) throw new Error('Expected chooser.'); vi.mocked(api.pickDirectory).mockResolvedValueOnce(selected).mockResolvedValueOnce(null);
