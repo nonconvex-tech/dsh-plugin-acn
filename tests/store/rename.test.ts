@@ -11,13 +11,18 @@ it('retries a transient Windows sharing violation without removing the old desti
   const root = await fs.mkdtemp(join(tmpdir(), 'acn-rename-')); const source = join(root, 'new'); const target = join(root, 'current');
   try {
     await fs.writeFile(source, 'new'); await fs.writeFile(target, 'old');
-    const original = fs.rename.bind(fs); let blocked = true;
+    const original = fs.rename.bind(fs);
+    let remainingSharingViolations = 6;
     const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
-      if (blocked) { blocked = false; expect(await fs.readFile(target, 'utf8')).toBe('old'); throw Object.assign(new Error('Temporarily busy'), { code: 'EPERM' }); }
+      if (remainingSharingViolations > 0) {
+        remainingSharingViolations -= 1;
+        expect(await fs.readFile(target, 'utf8')).toBe('old');
+        throw Object.assign(new Error('Temporarily busy'), { code: 'EPERM' });
+      }
       await original(from, to);
     });
     await renameFile(source, target);
-    expect(rename).toHaveBeenCalledTimes(2); expect(await fs.readFile(target, 'utf8')).toBe('new');
+    expect(rename).toHaveBeenCalledTimes(7); expect(await fs.readFile(target, 'utf8')).toBe('new');
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 it.each(['win32', 'darwin'])('keeps permanent failures observable on %s', async (platform) => {
@@ -25,5 +30,5 @@ it.each(['win32', 'darwin'])('keeps permanent failures observable on %s', async 
   const failure = Object.assign(new Error('Access denied'), { code: 'EACCES' });
   const rename = vi.spyOn(fs, 'rename').mockRejectedValue(failure);
   await expect(renameFile('source', 'target')).rejects.toBe(failure);
-  expect(rename).toHaveBeenCalledTimes(platform === 'win32' ? 6 : 1);
+  expect(rename).toHaveBeenCalledTimes(platform === 'win32' ? 13 : 1);
 });

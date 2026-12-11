@@ -11,6 +11,32 @@ import { context } from '../helpers.js';
 import { waitJob } from './helpers.js';
 
 describe('persistent worker', () => {
+  it('stops polling for preemption while publishing a completed job', async () => {
+    const root = await fs.mkdtemp(join(tmpdir(), 'acn-jobs-'));
+    const worker = new DurableWorker(context(root), { pollMs: 10 });
+    const inspections = vi.spyOn(worker.queue, 'list');
+    let release = () => {};
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const original = worker.queue.settle.bind(worker.queue);
+    const publishing = vi.spyOn(worker.queue, 'settle').mockImplementation(async (...args) => {
+      await waiting;
+      return original(...args);
+    });
+    try {
+      worker.register('finalize', () => Promise.resolve({ done: true }));
+      const job = await worker.enqueue('finalize', {}, 'session-a');
+      await worker.start();
+      await vi.waitFor(() => { expect(publishing).toHaveBeenCalled(); });
+      const count = inspections.mock.calls.length;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(inspections).toHaveBeenCalledTimes(count);
+      release();
+      expect(await waitJob(worker.queue, job.id)).toMatchObject({ attempts: 1, result: { done: true } });
+    } finally {
+      release(); await worker.close(); publishing.mockRestore(); inspections.mockRestore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
   it('ignores retired private-review jobs without changing them or blocking knowledge work', async () => {
     const root = await fs.mkdtemp(join(tmpdir(), 'acn-jobs-')); const worker = new DurableWorker(context(root), { pollMs: 10 });
     try {

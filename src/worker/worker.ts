@@ -101,9 +101,12 @@ export class DurableWorker {
       monitor.unref();
       try {
         const result = await handler(job, { signal: active.abort.signal, prepared: () => { active.prepared = true; }, committed: () => { active.prepared = false; } });
+        // 处理器已结束，停止抢占轮询，避免与同一任务的状态提交反复争用文件。
+        clearInterval(monitor);
         this.lease.check();
         await this.queue.settle(job, 'succeeded', result === undefined ? {} : { result });
       } catch (error) {
+        clearInterval(monitor);
         const reason: unknown = active.abort.signal.aborted ? active.abort.signal.reason : error;
         if (active.prepared) await this.queue.settle(job, job.attempts < 5 ? 'queued' : 'failed', { lastErrorKind: 'storage', lastError: '本地提交待 checkpoint 恢复；请检查存储后重试任务。', nextRunAt: Date.now() + 1000 });
         else if (reason instanceof DreamStopped || reason instanceof DreamYield) await this.queue.settle(job, 'queued', { attempts: Math.max(0, job.attempts - 1) });
@@ -117,7 +120,7 @@ export class DurableWorker {
             ...(retryable ? { nextRunAt: Date.now() + Math.max((this.options.retryBaseMs ?? 500) * 2 ** (job.attempts - 1), reason instanceof JobError ? reason.retryAfterMs ?? 0 : 0) } : {}),
           });
         }
-      } finally { clearInterval(monitor); this.active = undefined; }
+      } finally { this.active = undefined; }
     }
   }
   async close(): Promise<void> {

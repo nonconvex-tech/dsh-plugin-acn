@@ -87,8 +87,11 @@ describe('process crash recovery', () => {
     const executions = (await fs.readFile(join(root, 'executions.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { jobId: string; process: number });
     expect(new Set(executions.map((entry) => entry.jobId)).size).toBe(12); expect(executions).toHaveLength(12); expect(new Set(executions.map((entry) => entry.process)).size).toBe(1);
     const holder = executions[0]?.process === a.child.pid ? a : b; await holder.kill(); await expireOrphanLocks(root);
-    const next = await queue.enqueue('finalize', { index: 13 }, 'session-13'); await waitJob(queue, next.id);
-    const all = (await fs.readFile(join(root, 'executions.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { process: number });
-    expect(all).toHaveLength(13); expect(all.at(-1)?.process).not.toBe(holder.child.pid);
+    const survivor = holder === a ? b : a;
+    const next = await queue.enqueue('finalize', { index: 13 }, 'session-13');
+    expect(await waitJob(queue, next.id)).toMatchObject({ state: 'succeeded', attempts: 1 });
+    const all = (await fs.readFile(join(root, 'executions.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { jobId: string; process: number });
+    expect(all).toHaveLength(13);
+    expect(all.at(-1)).toEqual({ jobId: next.id, process: survivor.child.pid });
   });
 });
