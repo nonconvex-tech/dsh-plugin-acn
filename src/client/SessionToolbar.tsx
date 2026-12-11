@@ -94,7 +94,7 @@ function SessionControls({ api, c, block, openSettings, openKnowledge, sessionId
         const item = data.activities.find((activity) => activity.sessionId === sessionId && activity.unseen && ['succeeded', 'failed'].includes(activity.state) && !seen.current.has(`${data.key}:${activity.id}:${activity.updatedAt}`));
         setCompletion((current) => {
           if (!result.session?.showCompletion) return undefined;
-          if (current?.runtimeKey === data.key && data.activities.some((row) => row.id === current.id && row.updatedAt === current.updatedAt)) return current;
+          if (current?.sessionId === sessionId && current.runtimeKey === data.key && data.activities.some((row) => row.id === current.id && row.updatedAt === current.updatedAt)) return current;
           return item === undefined ? undefined : { ...item, runtimeKey: data.key };
         });
       } catch { /* 轮询失败不撤销已验证的归属；显式同步和活动页提供重试。 */ }
@@ -103,10 +103,20 @@ function SessionControls({ api, c, block, openSettings, openKnowledge, sessionId
     void poll(); const timer = setInterval(() => { void poll(); }, 2500);
     return () => { controller.abort(); clearInterval(timer); };
   }, [api, sessionId, view?.key, view?.showCompletion, loadError, visible, block]);
-  const showCompletion = visible && !inDialog && completion?.runtimeKey === view?.key && !suppressed && !menu && notice === undefined && view?.showCompletion === true;
+  const showCompletion = completion?.sessionId === sessionId && visible && !inDialog && completion?.runtimeKey === view?.key && !suppressed && !menu && notice === undefined && view?.showCompletion === true;
   useEffect(() => {
     if (!view?.showCompletion || completion?.runtimeKey !== view.key) setCompletion(undefined);
   }, [view?.key, view?.showCompletion, completion?.runtimeKey]);
+  function dismissCompletion() {
+    if (completion) {
+      const version = `${completion.runtimeKey}:${completion.id}:${completion.updatedAt}`;
+      if (!seen.current.has(version)) {
+        seen.current.add(version);
+        void api.interact({ action: 'ack', key: completion.runtimeKey, id: completion.id, version: completion.updatedAt }).catch(() => undefined);
+      }
+    }
+    setCompletion(undefined);
+  }
   useEffect(() => {
     if (completion === undefined || !showCompletion) return;
     let second = 0;
@@ -186,6 +196,6 @@ function SessionControls({ api, c, block, openSettings, openKnowledge, sessionId
       <hr className="acn-separator" /><MenuItem icon="settings" onClick={() => { finishMenu(() => { openSettings(team && trouble ? 'upstreams' : undefined); }); }}>{settingsLabel}</MenuItem>
     </ComposerMenu>}
     {notice && !suppressed && <Notice c={c} failed={notice.failed} close={() => { setNotice(undefined); }}>{notice.text}</Notice>}
-    {completion && showCompletion && <Notice c={c} failed={completion.state === 'failed' || completion.requiresAttention === true} close={() => { setCompletion(undefined); }}><strong>{completion.kind} · {activityState(completion, c)}</strong><p>{completion.error ? displayMessage(completion.error, c, completion.errorInfo) : activitySummary(completion, c)}</p><button type="button" className="acn-tab" onClick={() => { openKnowledge(view?.key ?? 'personal', true); setCompletion(undefined); }}>{c('查看处理活动', 'View activity')}</button></Notice>}
+    {completion && showCompletion && <Notice c={c} failed={completion.state === 'failed' || completion.requiresAttention === true} close={dismissCompletion}><strong>{completion.kind} · {activityState(completion, c)}</strong><p>{completion.error ? displayMessage(completion.error, c, completion.errorInfo) : activitySummary(completion, c)}</p><button type="button" className="acn-tab" onClick={() => { openKnowledge(view?.key ?? 'personal', true); dismissCompletion(); }}>{c('查看处理活动', 'View activity')}</button></Notice>}
   </>;
 }

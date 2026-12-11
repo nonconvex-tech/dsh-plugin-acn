@@ -92,7 +92,11 @@ export class AcnDream {
     control.signal.throwIfAborted();
     const jobs = await this.knowledge.jobs?.queue.list() ?? [];
     if (jobs.some((current) => current.id === job.id && current.payload['paused'] === true)) throw new DreamStopped();
-    if (jobs.some((job) => this.knowledge.jobs?.canRun(job) && jobPriority[job.kind] < jobPriority.dream)) throw new DreamYield();
+    const worker = this.knowledge.jobs;
+    for (const candidate of jobs) {
+      if (worker?.canRun(candidate) && jobPriority[candidate.kind] < jobPriority.dream &&
+        !await worker.queue.formationBlocked(candidate, jobs)) throw new DreamYield();
+    }
   }
   private async call<T>(job: Job, control: JobControl, phase: StructuredPhase, data: object, schema: z.ZodType<T>, parse: (value: T) => T = (value) => value, systemName = 'claim_dream_legacy.j2'): Promise<T> {
     await this.boundary(job, control); await this.beforeCall?.(); const route = await resolveRoute(this.knowledge.config.llm, this.knowledge.context());

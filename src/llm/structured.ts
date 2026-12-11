@@ -40,13 +40,14 @@ export function transportError(error: unknown): JobError {
   const delay = 'providerRetryAfterMs' in record ? record.providerRetryAfterMs : undefined;
   const retryAfterMs = typeof delay === 'number' && Number.isFinite(delay) && delay > 0 && delay <= 2_147_483_647 ? Math.ceil(delay) : undefined;
   const retry = (kind: string, message: string) => new JobError(kind, message + (retryAfterMs === undefined ? '' : ` 提供商要求至少等待 ${Math.ceil(retryAfterMs / 1000)} 秒。`), true, retryAfterMs);
+  if (status === 413 || code === 'HTTP_413') return new JobError('request_size', '模型网关拒绝了过大的请求正文（HTTP 413）。');
   if (code === 'CONTEXT_WINDOW_EXCEEDED') return new JobError('context_limit', '后台模型输入超过上下文容量（CONTEXT_WINDOW_EXCEEDED）；请配置更大上下文的模型后重试任务。');
   // 只公开已知分类与固定建议，不转发提供商错误正文或任意 code。
   if (/^(?:AUTH|AUTH_FAILED|INVALID_CREDENTIAL|MISSING_CREDENTIAL)$/.test(code) || status === 401 || status === 403) return new JobError('model_auth', '后台模型鉴权失败（AUTH）；请在 DSH 模型设置中检查提供商的凭据配置后重试。');
   if (code === 'QUOTA' || code === 'ACCOUNT_QUOTA' || status === 402) return new JobError('model_quota', '后台模型额度不足（QUOTA）；请检查提供商额度或更换知识处理模型后重试。');
   if (code === 'MALFORMED_RESPONSE') return new JobError('model_response', '后台模型返回的响应格式无效（MALFORMED_RESPONSE）；可稍后重试或更换知识处理模型。');
   if (code === 'NO_ADAPTER') return new JobError('route', '后台模型适配器不可用（NO_ADAPTER）；请检查 DSH 中的提供商与知识处理模型配置。');
-  if (code === 'INVALID_REQUEST' || status === 400 || status === 413) return new JobError('model_request', '后台模型拒绝请求（INVALID_REQUEST）；请检查所选模型支持的参数和上下文、输出上限。');
+  if (code === 'INVALID_REQUEST' || status === 400) return new JobError('model_request', '后台模型拒绝请求（INVALID_REQUEST）；请检查所选模型支持的参数和上下文、输出上限。');
   if (code === 'EMPTY_RESPONSE') return retry('model_empty', '后台模型返回空响应（EMPTY_RESPONSE）；可稍后重试或更换知识处理模型。');
   if (code === 'RATE_LIMIT' || code === 'RATE_LIMITED' || status === 429) return retry('model_rate_limit', '后台模型请求受限（RATE_LIMIT）；请稍后重试或检查提供商并发限制。');
   if (code === 'TIMEOUT' || code === 'ETIMEDOUT' || code === 'HTTP_408' || status === 408) return retry('timeout', '后台模型调用超时（TIMEOUT）；请检查网络和模型服务，或调整超时后重试。');
@@ -57,7 +58,7 @@ export function transportError(error: unknown): JobError {
 export async function structuredCall<T>(options: {
   backend: StructuredBackend; context: StoreContext; config: ResolvedConfig['llm']; route: Route; jobId: string;
   system: string; input: string; schema: z.ZodType; parse(value: unknown): T; signal: AbortSignal;
-  phase?: StructuredPhase;
+  phase?: StructuredPhase; splitOnOutputLimit?: boolean;
 }): Promise<T> {
   const { backend, context, config, route, jobId, signal } = options;
   let feedback = '';
@@ -79,6 +80,9 @@ export async function structuredCall<T>(options: {
           response = await abortable(backend(route, `${options.system}\n只输出一个 JSON 对象，不调用工具。必须符合此 JSON schema：\n${schema}${feedback}`, options.input, config.maxOutputTokens, callSignal), callSignal);
         } catch (error) {
           signal.throwIfAborted();
+          if (error instanceof JobError && error.kind === 'structured_output_limit' && options.splitOnOutputLimit) {
+            outcome = 'invalid'; invalid = { kind: 'output_limit' }; throw error;
+          }
           if (error instanceof JobError && ['structured_output', 'structured_output_limit', 'structured_output_content'].includes(error.kind)) { outcome = 'invalid'; lastInvalid = error.kind === 'structured_output_limit' ? 'output_limit' : error.kind === 'structured_output_content' ? 'non_text' : 'incomplete'; invalid = { kind: lastInvalid }; feedback = `\n上次响应未通过校验：${error.message}\n请重新提交完整 JSON 对象。`; break; }
           const failure = timeout.aborted ? transportError({ code: 'TIMEOUT' }) : transportError(error);
           // 服务要求等待时交给现有持久队列调度，不在这里连发或占住 worker 等待。

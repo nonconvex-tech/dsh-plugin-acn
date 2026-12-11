@@ -10,6 +10,9 @@ import { writeYamlAtomic } from '../store/yaml.js';
 import { withFileLock } from '../store/lock.js';
 import { FormationStore } from './checkpoint.js';
 import { TranscriptStore, RouteSchema, processedThrough } from './transcript.js';
+import { bisect, segments } from './segments.js';
+import type { Fragment } from './segments.js';
+import type { PreparedFormation } from './prepare.js';
 import type { Projection, Route } from './transcript.js';
 import { RecapOutputSchema } from './schema.js';
 import { prepareFormation, recapClaimIds } from './prepare.js';
@@ -28,6 +31,8 @@ export class AcnFormation {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly attached = new Set<string>();
   private readonly activeSessions = new Set<string>();
+  private scanTask: Promise<void> | undefined;
+  private readonly unavailable = new Map<string, number>();
   private scanner: ReturnType<typeof setInterval> | undefined;
   private started = false;
   private closing = false;
@@ -41,23 +46,20 @@ export class AcnFormation {
     this.captures = new FormationCapture(this.transcript, replay);
     this.unregister = [this.worker.register('recap', (job, control) => this.run(job, control)), this.worker.register('finalize', (job, control) => this.run(job, control))];
   }
-  async start(): Promise<void> {
+  async start(backgroundScan = false): Promise<void> {
     await new FormationStore(this.knowledge.context()).recover();
-    for (const id of await this.transcript.sessions(true)) {
-      try {
-        await this.captures.prepare(id);
-        await this.transcript.record(id, {});
-        const state = await this.transcript.state(id);
-        if (state.archivePending) await this.finishArchive(id);
-      } catch (error) { this.report('replay', id, error); }
-    }
     await this.worker.start();
     this.started = true;
-    this.scanner = setInterval(() => { this.schedule('scan', undefined, () => this.scanPending(Date.now())); }, this.knowledge.config.formation.recapScanSeconds * 1000);
+    const scan = () => {
+      if (this.closing || this.scanTask) return;
+      this.scanTask = this.scanPending(Date.now()).catch((error: unknown) => this.report('scan', undefined, error)).finally(() => { this.scanTask = undefined; });
+    };
+    this.scanner = setInterval(scan, this.knowledge.config.formation.recapScanSeconds * 1000);
     this.scanner.unref();
-    await this.scanPending(Date.now());
+    scan();
+    if (!backgroundScan) await this.scanTask;
   }
-  attach(id: string): void { this.attached.add(id); this.idle(id); }
+  attach(id: string): void { this.unavailable.delete(id); this.attached.add(id); this.idle(id); }
   capture(id: string, projection: Projection, compactedUntil?: number): void {
     if (this.closing) return;
     this.schedule('projection', id, async () => {
@@ -130,16 +132,22 @@ export class AcnFormation {
     const until = this.activeSessions.has(id) ? Math.max(processedThrough(state), ...state.completedTurns) : state.lastSeenSeq;
     return this.enqueueNew(id, 'recap', 'manual', until);
   }
-  async scan(now = Date.now()): Promise<void> { await this.pending; await this.scanPending(now); }
+  async scan(now = Date.now()): Promise<void> { await this.pending; await this.scanTask; this.unavailable.clear(); await this.scanPending(now); }
   private async scanPending(now: number): Promise<void> {
     if (this.closing) return;
     await this.reconcilePendingArchives();
     for (const id of new Set([...await this.transcript.sessions(true), ...this.captures.ids()])) {
-      try { await this.checkIdle(id, now); } catch (error) { this.report('scan', id, error); }
+      if (this.closing) return;
+      if ((this.unavailable.get(id) ?? 0) > now) continue;
+      try { await this.checkIdle(id, now); } catch (error) {
+        if (formationFault(error) === 'transcript_source') this.unavailable.set(id, now + 15 * 60_000);
+        this.report('scan', id, error);
+      }
     }
   }
   private async checkIdle(id: string, now: number): Promise<void> {
     if (!this.started || this.closing || this.activeSessions.has(id)) return;
+    if ((this.unavailable.get(id) ?? 0) > now) return;
     await this.captures.prepare(id);
     await this.flushCompaction(id);
     await this.finishArchive(id);
@@ -209,14 +217,15 @@ export class AcnFormation {
     const untilSeq = Math.min(requestedUntil ?? state.lastSeenSeq, state.lastSeenSeq, state.autoPaused ? state.archivedThroughSeq ?? -1 : state.lastSeenSeq);
     const cursor = processedThrough(state);
     if (untilSeq <= cursor || !(await this.transcript.read(id)).some((entry) => entry.seq > cursor && entry.seq <= untilSeq && entry.text.trim() !== '')) return null;
-    const existing = (await this.worker.queue.list()).find((job) => job.sessionId === id && (job.kind === kind || kind === 'recap' && job.kind === 'finalize') && typeof job.payload['untilSeq'] === 'number' && job.payload['untilSeq'] >= untilSeq && (job.state === 'queued' || job.state === 'running' || trigger.endsWith('-idle') && job.state === 'failed'));
+    const existing = (await this.worker.queue.list()).find((job) => job.sessionId === id && (job.kind === kind || kind === 'recap' && job.kind === 'finalize') && typeof job.payload['untilSeq'] === 'number' && job.payload['untilSeq'] >= untilSeq && (job.state === 'queued' || job.state === 'running' || (job.state === 'failed' || job.state === 'cancelled')));
     if (existing !== undefined) return existing;
     return this.worker.enqueue(kind, { untilSeq, trigger }, id);
   }
   private async enqueue(id: string, kind: 'finalize' | 'recap', requestedUntil?: number): Promise<Job> {
     const state = await this.transcript.state(id);
     const untilSeq = Math.min(requestedUntil ?? state.lastSeenSeq, state.lastSeenSeq, state.archiveIntent ?? (state.autoPaused ? state.archivedThroughSeq ?? -1 : state.lastSeenSeq));
-    return this.worker.enqueue(kind, { untilSeq }, id);
+    const held = (await this.worker.queue.list()).find((job) => job.sessionId === id && (job.kind === 'recap' || job.kind === 'finalize') && (job.state === 'failed' || job.state === 'cancelled') && job.payload['untilSeq'] === untilSeq);
+    return held ?? this.worker.enqueue(kind, { untilSeq }, id);
   }
   private async run(job: Job, control: JobControl): Promise<Job['result']> {
     const id = job.sessionId;
@@ -233,16 +242,65 @@ export class AcnFormation {
     }
     const entries = (await this.transcript.read(id)).filter((entry) => entry.seq > fromSeq && entry.seq <= untilSeq);
     if (entries.length === 0) throw new JobError('transcript', '待处理区间的会话投影缺失；已保留任务，请检查本地 transcript 后重试。');
-    const analysisClaims = (await this.knowledge.snapshot()).claims;
+    const { claims: analysisClaims } = await this.knowledge.snapshot();
+    const occupiedIds = new Set<string>(analysisClaims.map((entity) => entity.id));
     const configured = this.knowledge.config.llm;
     const route = configured.provider && configured.model ? { provider: configured.provider, model: configured.model } : state.lastRoute;
     // 会话任务只能使用自身已记录路由；全局 last_route 留给后续无会话任务。
     if (route === undefined) throw new JobError('route', '没有本会话的 request/header 路由。请先完成一次会话请求，或配置 llm.provider 和 llm.model，然后用 /acn-status retry 重试。');
-    const input = JSON.stringify({ instruction: '根据本段真实任务证据形成可复用知识；没有有价值的新增或更新时返回空数组。', transcript_projection: { complete_history: false, from_seq_exclusive: fromSeq, until_seq_inclusive: untilSeq, excluded: ['system_instructions', 'catalog_injection', 'compaction_replacement', 'reasoning', 'private_memory', 'run_code_wrapper'], tool_results: 'complete_public_results', legacy_tool_result_completeness: 'unknown' }, transcript: entries.map((entry) => ({ role: entry.type, content: entry.text, ...(entry.projection === undefined ? {} : { projection: entry.projection }) })), local_claims: analysisClaims.filter((claim) => claim.status !== 'deprecated') });
-    const prepared = await structuredCall({ backend: this.backend, context: this.knowledge.context(), config: configured, route, jobId: job.id, system: this.render('session_recap.j2', {}), input, schema: RecapOutputSchema,
-      parse: (value) => prepareFormation(value, this.knowledge.context().agentId, analysisClaims, recapClaimIds(entries.map((entry) => entry.text))), signal: control.signal });
+    const context = this.knowledge.context();
+    const system = this.render('session_recap.j2', {});
+    const prepared: PreparedFormation = { claims: [], disputes: [], usedClaimIds: [], warnings: [] };
+    const visible = new Map(analysisClaims.filter((claim) => claim.status !== 'deprecated').map((claim) => [claim.id, claim]));
+    const changed = new Map<string, (typeof analysisClaims)[number]>();
+    const analyze = async (part: Fragment[], budget: number): Promise<void> => {
+      control.signal.throwIfAborted();
+      const ids = recapClaimIds(part.map((entry) => entry.text));
+      const references = new Set<string>(ids);
+      const ordered = [...visible.values()].sort((a, b) => Number(changed.has(b.id)) - Number(changed.has(a.id)) || Number(references.has(b.id)) - Number(references.has(a.id)));
+      let remaining = budget;
+      const local = ordered.filter((claim) => {
+        const size = Buffer.byteLength(JSON.stringify(claim)) + 1;
+        // 本轮已生成的草稿始终可见，后段证据可以更正前段结论。
+        if (size > remaining && !changed.has(claim.id)) return false;
+        remaining -= size;
+        return true;
+      });
+      const input = JSON.stringify({ instruction: '根据本段真实任务证据形成可复用知识；没有有价值的新增或更新时返回空数组。', transcript_projection: { complete_history: false, from_seq_exclusive: part[0]?.seq === entries[0]?.seq ? fromSeq : (part[0]?.seq ?? fromSeq + 1) - 1, until_seq_inclusive: part.at(-1)?.seq, excluded: ['system_instructions', 'catalog_injection', 'compaction_replacement', 'reasoning', 'private_memory', 'run_code_wrapper'], tool_results: part.some((entry) => entry.partial) ? 'fragment' : 'complete_public_results', legacy_tool_result_completeness: 'unknown' }, transcript: part.map((entry) => ({ role: entry.type, content: entry.text, ...(entry.partial ? { partial: true } : {}), ...(entry.projection === undefined ? {} : { projection: entry.projection }) })), local_claims: local });
+      let result: PreparedFormation;
+      try {
+        result = await structuredCall({ backend: this.backend, context, config: configured, route, jobId: job.id, system, input, schema: RecapOutputSchema,
+          splitOnOutputLimit: part.length > 1 || part.reduce((bytes, entry) => bytes + Buffer.byteLength(entry.text), 0) > 1024,
+          parse: (value) => prepareFormation(value, context.agentId, local, ids, undefined, { occupiedIds }), signal: control.signal });
+      } catch (error) {
+        if (!(error instanceof JobError) || !['request_size', 'context_limit', 'structured_output_limit'].includes(error.kind)) throw error;
+        const halves = bisect(part);
+        // 固定提示词或输出预留本身超限时，停止缩分并保留游标。
+        if (error.kind !== 'structured_output_limit' && local.some((claim) => !changed.has(claim.id)) && (!halves || Buffer.byteLength(input) < 8192)) {
+          await analyze(part, 0);
+          return;
+        }
+        if (!halves) throw error;
+        const smaller = Math.floor(budget / 2);
+        for (const half of halves) await analyze(half, smaller);
+        return;
+      }
+      for (const claim of result.claims) { changed.set(claim.id, claim); visible.set(claim.id, claim); }
+      for (const entity of [...result.claims, ...result.disputes]) occupiedIds.add(entity.id);
+      prepared.disputes.push(...result.disputes);
+      for (const id of result.usedClaimIds) if (!prepared.usedClaimIds.includes(id)) prepared.usedClaimIds.push(id);
+      prepared.warnings.push(...result.warnings);
+    };
+    for (const part of segments(entries, 192 * 1024)) await analyze(part, 64 * 1024);
+    prepared.claims = [...changed.values()];
     control.signal.throwIfAborted();
-    if (job.kind === 'recap' && (await this.worker.queue.list()).some((candidate) => candidate.kind === 'finalize' && candidate.sessionId === id && candidate.state === 'queued')) throw new Preempted();
+    if (job.kind === 'recap') {
+      const jobs = await this.worker.queue.list();
+      for (const candidate of jobs) {
+        if (candidate.kind === 'finalize' && candidate.sessionId === id && this.worker.queue.covers(candidate, job) && this.worker.canRun(candidate) &&
+          !await this.worker.queue.formationBlocked(candidate, jobs)) throw new Preempted();
+      }
+    }
     const task = entries.filter((entry) => entry.type === 'user').map((entry) => entry.text).join('\n') || '本段会话知识复盘';
     return this.knowledge.applyFormation({ sessionId: id, jobId: job.id, kind: job.kind === 'recap' ? 'recap' : 'finalize', fromSeq, untilSeq, analysisClaims, prepared, task }, control);
   }
@@ -256,6 +314,7 @@ export class AcnFormation {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     try {
+      await this.scanTask;
       await this.pending;
       if (this.knowledge.config.formation.finalizeOnDispose) for (const id of this.attached) {
         try { await this.captures.prepare(id); await this.enqueue(id, 'finalize'); }

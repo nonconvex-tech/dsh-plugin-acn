@@ -63,6 +63,7 @@ export async function allActivities(knowledge: AcnKnowledge, supports: (kind: Jo
       details.incompleteCandidates = progress?.entries.filter((entry) => entry.status === 'skipped').map((entry) => ({ groupId: entry.candidate.group_id, claimIds: entry.candidate.claim_ids, reason: entry.reason ?? '' })) ?? [];
     }
     return { id: job.id, kind: job.kind, state: inactive || job.payload['paused'] === true ? 'paused' : job.state, attempts: job.attempts, updatedAt: job.updatedAt,
+      ...(typeof job.payload['untilSeq'] === 'number' && (job.kind === 'recap' || job.kind === 'finalize') ? { untilSeq: job.payload['untilSeq'] } : {}),
       unseen: !(job.kind === 'inbox' && job.state === 'succeeded' && emptyInbox(job.result)) && presentation !== null && job.updatedAt >= presentation.baselineAt && presentation.seen[job.id] !== job.updatedAt,
       ...(job.sessionId === undefined ? {} : { sessionId: job.sessionId }), ...details,
       ...(job.state === 'succeeded' && unchanged ? { summaryInfo: { code: 'no_changes' } } : {}),

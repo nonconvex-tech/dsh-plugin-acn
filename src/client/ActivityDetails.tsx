@@ -1,3 +1,4 @@
+import { useState } from 'react';
 // 展示本地处理、未完成项和投递结果，恢复操作只面向当前可执行的动作。
 import type { InteractionApi } from './TeamSettingsPage.js';
 import type { Activity, InteractionRequest } from '../interaction.js';
@@ -10,10 +11,11 @@ export function activityState(item: Activity, c: Copy): string {
   if (item.state === 'succeeded' && item.incompleteCandidates?.length) return c('部分完成，有未完成项', 'Partially completed; unfinished items');
   if (item.state === 'succeeded' && item.budgetLimited) return c('已按额度收尾', 'Closed at the request budget');
   if (item.state === 'succeeded' && item.warnings?.length) return c('本地完成，有警告', 'Locally completed with warnings');
-  return ({ queued: c('等待处理', 'Queued'), running: c('正在处理', 'Running'), succeeded: item.kind && item.summaryInfo?.code !== 'no_changes' ? c('已应用到本地', 'Applied locally') : c('已完成', 'Completed'), failed: c('处理失败', 'Failed'), paused: c('已暂停', 'Paused'), cancelled: c('已取消', 'Cancelled'), rejected: c('团队拒绝，未投递', 'Rejected; not delivered') })[item.state] ?? item.state;
+  return ({ queued: c('等待处理', 'Queued'), running: c('正在处理', 'Running'), succeeded: item.kind && item.summaryInfo?.code !== 'no_changes' ? c('已应用到本地', 'Applied locally') : c('已完成', 'Completed'), failed: c('处理失败', 'Failed'), paused: c('已暂停', 'Paused'), cancelled: c('已取消', 'Cancelled'), skipping: c('正在跳过', 'Skipping'), skipped: c('已跳过', 'Skipped'), rejected: c('团队拒绝，未投递', 'Rejected; not delivered') })[item.state] ?? item.state;
 }
 export function activitySummary(item: Activity, c: Copy): string {
   if (item.kind === 'delivery' && item.state === 'succeeded') return c('此版本已收到团队投递确认。', 'This version was acknowledged by the team.');
+  if (item.state === 'skipped') return c('已跳过该区间，后续复盘从下一段开始。', 'This range was skipped. Recap resumes with the next range.');
   if (item.state === 'cancelled' || item.state === 'paused') {
     if (item.summaryInfo) return displayMessage(item.summary, c, item.summaryInfo);
     if (item.retryable === false && item.summary) return c(item.summary, item.state === 'paused'
@@ -37,6 +39,7 @@ export function ActivityDetails({ item, runtimeKey, busy, c, showSummary = true,
   item: Activity; runtimeKey: string; busy: boolean; c: Copy; api: InteractionApi; showSummary?: boolean; action: (request: InteractionRequest) => void;
   openSource?: ((id: string) => void) | undefined; openClaim: (id: string, from: string) => void; openComponents?: (() => void) | undefined;
 }) {
+  const [confirmVersion, setConfirmVersion] = useState<number>();
   const phaseCounts = item.phase && item.state !== 'succeeded' ? Object.entries(item.counts ?? {}).filter(([key]) => ['modelSteps', 'wrapUpSteps'].includes(key)) : [];
   const handlerInactive = item.errorInfo?.code === 'task.handler_inactive';
   return <div className="acn-activity-detail">
@@ -52,7 +55,12 @@ export function ActivityDetails({ item, runtimeKey, busy, c, showSummary = true,
     <p style={muted}>{item.entityId ?? item.id}{(item.kind !== 'delivery' || item.attempts > 0) && <> · {c('尝试次数', 'Attempts')}: {item.attempts}</>}</p>
     </div></details>
     {handlerInactive && openComponents && <div><Button disabled={busy} onClick={openComponents}>{c('前往插件管理', 'Open plugin manager')}</Button></div>}
-    {item.kind !== 'delivery' && item.retryable !== false && (item.state === 'failed' || item.state === 'paused') && <Button disabled={busy || handlerInactive} onClick={() => { action({ action: 'retry', key: runtimeKey, id: item.id }); }}>{handlerInactive ? c('启用组件后继续', 'Enable the component to continue') : item.state === 'paused' ? c('继续任务', 'Continue task') : c('重试任务', 'Retry task')}</Button>}
+    {item.untilSeq !== undefined && ['queued', 'running', 'failed', 'paused'].includes(item.state) && <Button disabled={busy} onClick={() => action({ action: 'cancel_recap', key: runtimeKey, id: item.id, version: item.updatedAt })}>{c('取消任务', 'Cancel task')}</Button>}
+    {item.untilSeq !== undefined && ['failed', 'cancelled'].includes(item.state) && (confirmVersion === item.updatedAt ? <div role="group">
+      <p>{c('跳过后，下次复盘将从这段记录之后开始。', 'Future recaps will start after this range.')} · {item.untilSeq}</p>
+      <Button disabled={busy} onClick={() => { setConfirmVersion(undefined); action({ action: 'skip_recap', key: runtimeKey, id: item.id, version: item.updatedAt }); }}>{c('确认跳过', 'Confirm skip')}</Button>
+      <Button onClick={() => setConfirmVersion(undefined)}>{c('返回', 'Back')}</Button></div> : <Button disabled={busy} onClick={() => setConfirmVersion(item.updatedAt)}>{c('跳过这段记录', 'Skip this range')}</Button>)}
+    {item.kind !== 'delivery' && item.retryable !== false && (item.state === 'failed' || item.state === 'paused' || item.state === 'cancelled' && item.untilSeq !== undefined) && <Button disabled={busy || handlerInactive} onClick={() => { action({ action: 'retry', key: runtimeKey, id: item.id }); }}>{handlerInactive ? c('启用组件后继续', 'Enable the component to continue') : item.state === 'paused' ? c('继续任务', 'Continue task') : c('重试任务', 'Retry task')}</Button>}
     {item.kind === 'delivery' && item.retryable && <Button disabled={busy} onClick={() => { action({ action: 'retry_delivery', key: runtimeKey }); }}>{c('重试团队投递', 'Retry team delivery')}</Button>}
     {item.state === 'rejected' && !item.acknowledged && <Button disabled={busy} onClick={() => { action({ action: 'ack', key: runtimeKey, id: item.id, version: item.updatedAt }); }}>{c('标记已知悉', 'Mark acknowledged')}</Button>}
     {item.kind === 'dream' && item.state === 'succeeded' && (item.budgetLimited || Boolean(item.incompleteCandidates?.length)) && <Button disabled={busy} title={c('会调用知识模型并读取当前 Claim', 'Uses the knowledge model and reads current claims')} onClick={() => { action({ action: 'dream_again', key: runtimeKey, id: item.id }); }}>{c('重新整理当前知识', 'Start a new Dream')}</Button>}

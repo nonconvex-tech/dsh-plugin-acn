@@ -11,6 +11,7 @@ import { DreamTools, isDreamTool } from '../dream/autonomous.js';
 import { DreamValidationError } from '../dream/schema.js';
 import type { AutonomousDreamRunner } from '../dream/service.js';
 import { abortable, transportError } from '../llm/structured.js';
+import { outputControls } from '../llm/budget.js';
 import { JobError } from '../worker/types.js';
 import { toolParameters } from './tool-schema.js';
 
@@ -42,7 +43,14 @@ export function autonomousDreamRunner(ctx: Context): AutonomousDreamRunner {
     const requestDeadline = new AbortController(); const bounded = AbortSignal.any([signal, requestDeadline.signal]); let stepError: Error | undefined; let completed = false;
     let clearRequestTimeout = () => {}; let toolJsonRetries = 0; let toolJsonFeedback = '';
     const binding = ctx.get('acnRuntime')?.backgroundSelection(session.knowledge.config);
-    const handle = await ctx.agents.create({ sessionId: SessionId(`acn-dream-${randomUUID()}`), meta: { cwd: session.workspace, origin: 'subagent', delegationDepth: 1, agentPreset: 'acn-dream' }, agentOptions: { ...route, maxTokens: config.maxOutputTokens }, signal: bounded, setup: (child, agent) => {
+    const budgetSignal = AbortSignal.any([bounded, AbortSignal.timeout(config.timeoutMs)]);
+    const model = await abortable(ctx.llm.resolveModelInfo(route.provider, route.model, budgetSignal), budgetSignal).catch((error: unknown) => {
+      bounded.throwIfAborted();
+      throw transportError(budgetSignal.aborted ? { code: 'TIMEOUT' } : error);
+    });
+    const initialInput = JSON.stringify(await session.input());
+    let toolDeclarations = '[]';
+    const handle = await ctx.agents.create({ sessionId: SessionId(`acn-dream-${randomUUID()}`), meta: { cwd: session.workspace, origin: 'subagent', delegationDepth: 1, agentPreset: 'acn-dream' }, agentOptions: { ...route }, signal: bounded, setup: (child, agent) => {
       if (binding !== undefined) appendPluginRecord(agent.session, 'plugin:acn/team-selection', binding);
       child.tools.restrict({ allow: [] }); child.tools.presentAs('native');
       child.tools.guard((execution) => dreamToolGuard(execution.name, execution.arguments));
@@ -66,7 +74,9 @@ export function autonomousDreamRunner(ctx: Context): AutonomousDreamRunner {
       child.on('system-prompt/assemble', async (_assembly, _context, next) => {
         const assembly = await next();
         for (const context of assembly.contexts) if (!allowedContexts.has(context.name) && !shadowed.has(context.name)) { child.systemPrompt.context({ name: context.name, order: 0, text: '', interpolate: false }); shadowed.add(context.name); }
-        return { ...assembly, contexts: assembly.contexts.filter((context) => allowedContexts.has(context.name)), variables: {}, tools: assembly.tools.filter((tool) => isDreamTool(tool.name)) };
+        const tools = assembly.tools.filter((tool) => isDreamTool(tool.name));
+        toolDeclarations = JSON.stringify(tools);
+        return { ...assembly, contexts: assembly.contexts.filter((context) => allowedContexts.has(context.name)), variables: {}, tools };
       });
       child.on('agent/pre-step', async (_payload, next) => {
         // finish 后不再调用模型生成装饰性总结。
@@ -82,7 +92,18 @@ export function autonomousDreamRunner(ctx: Context): AutonomousDreamRunner {
         const expire = () => { requestDeadline.abort(timeout.reason); };
         timeout.addEventListener('abort', expire, { once: true });
         clearRequestTimeout = () => { timeout.removeEventListener('abort', expire); };
-        return next();
+        const history = payload.agent.session.deriveMessages();
+        const includesUser = history.some((message) => message.role === 'user');
+        const includesSystem = history.some((message) => message.role === 'system');
+        try {
+          const controls = outputControls(config.maxOutputTokens, model,
+            JSON.stringify(history) + (includesUser ? '' : initialInput),
+            toolDeclarations + (includesSystem ? '' : system) + session.budgetNotice() + toolJsonFeedback);
+          return { ...await next(), ...controls };
+        } catch (error) {
+          if (error instanceof JobError) stepError = error;
+          throw error;
+        }
       });
       // 一次模型尝试结束即解除其期限；工具执行和后续请求不累计到前一次调用。
       child.on('agent/assistant-stream', ({ frame }) => {
@@ -123,7 +144,7 @@ export function autonomousDreamRunner(ctx: Context): AutonomousDreamRunner {
     };
     try {
       bounded.throwIfAborted();
-      handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: JSON.stringify(await session.input()) }], source: { kind: 'acn-formation' } }));
+      handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: initialInput }], source: { kind: 'acn-formation' } }));
       await waitForTurn();
       // 普通文本不是协议收尾：沿用当前上下文给两次修复机会，每次仍经过额度准入。
       for (let repairs = 0; !session.finished && !session.exhausted && repairs < 2; repairs += 1) {

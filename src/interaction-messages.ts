@@ -91,6 +91,7 @@ const recovery: Record<string, string> = {
   transcript_limit: 'A single session projection exceeds the size limit. Keep the original session and contact the maintainer; oversized input cannot be silently skipped.',
   formation_enqueue: 'The formation task could not be queued. Projections are retained. Check local storage and recap again.',
   handler_inactive: 'The required background component is inactive. Enable it in the DSH plugin manager, then retry.',
+  request_size: 'The model gateway rejected the request body (HTTP 413).',
   context_limit: 'The model context limit was reached. Select a knowledge model with enough context and retry.',
   structured_output: 'The model repeatedly returned invalid JSON. Retry or choose another knowledge model.',
   structured_output_limit: 'The model output was truncated. Increase the output limit or choose another knowledge model, then retry.',

@@ -164,6 +164,15 @@ export async function executeInteraction(ctx: Context, input: InteractionRequest
       const report = await new UploadDelivery(knowledge.context(), knowledge.team).deliver(signal);
       return { ok: report.warnings.length === 0, message: report.warnings.length > 0 ? '团队投递未全部完成，请查看活动中的具体原因。' : report.pendingClaims + report.pendingDisputes > 0 ? '仍有投递正在进行或等待依赖，待投记录已保留。' : '本轮团队投递已完成。' };
     }
+    if (request.action === 'cancel_recap' || request.action === 'skip_recap') {
+      const config = pool.config(request.key, true);
+      if (!config?.agentId) throw new JobError('connection', '请选择可用的知识身份。');
+      // 取消和跳过只修改选中身份的本地队列，不应因此启动后台组件。
+      const knowledge = pool.isBase(request.key) ? pool.base : new AcnKnowledge(config, ctx.logger);
+      try { await new JobQueue(knowledge.context()).controlFormation(request.id, request.action, request.version); }
+      finally { if (knowledge !== pool.base) await knowledge.team?.close(); }
+      return { ok: true, message: '' };
+    }
     if (request.action === 'retry') {
       const config = pool.config(request.key);
       if (config === undefined) throw new JobError('connection', '连接已停用或删除，不能重试。');

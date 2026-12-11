@@ -9,6 +9,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { EvidenceTools, type EvidenceTool } from '../dream/evidence-store.js';
 import { DreamValidationError } from '../dream/schema.js';
 import { abortable, transportError } from '../llm/structured.js';
+import { outputControls } from '../llm/budget.js';
 import { JobError } from '../worker/types.js';
 import type { EvidenceExplorer } from '../dream/service.js';
 import { toolParameters } from './tool-schema.js';
@@ -20,7 +21,14 @@ export function restrictedExplorer(ctx: Context, system: string): EvidenceExplor
     signal.throwIfAborted();
     if (manifest.completed || manifest.model_steps >= manifest.limits.steps) { await store.complete(signal); return; }
     const timeout = AbortSignal.timeout(config.timeoutMs); const bounded = AbortSignal.any([signal, timeout]); let completed = false; let stepError: JobError | undefined; let budgetExhausted = false;
-    const handle = await ctx.agents.create({ sessionId: SessionId(`acn-evidence-${randomUUID()}`), meta: { cwd: manifest.workspace_root, origin: 'subagent', delegationDepth: 1, agentPreset: 'acn-evidence' }, agentOptions: { ...route, maxTokens: config.maxOutputTokens }, signal: bounded, setup: (child) => {
+    const budgetSignal = AbortSignal.any([bounded, AbortSignal.timeout(config.timeoutMs)]);
+    const model = await abortable(ctx.llm.resolveModelInfo(route.provider, route.model, budgetSignal), budgetSignal).catch((error: unknown) => {
+      bounded.throwIfAborted();
+      throw transportError(budgetSignal.aborted ? { code: 'TIMEOUT' } : error);
+    });
+    const initialInput = JSON.stringify({ task: '查证候选，读取有版本的直接材料；缺少证据则结束并保持原样。不要写入或请求扩大权限。', claims, workspace_root: manifest.workspace_root, limits: manifest.limits });
+    let toolDeclarations = '[]';
+    const handle = await ctx.agents.create({ sessionId: SessionId(`acn-evidence-${randomUUID()}`), meta: { cwd: manifest.workspace_root, origin: 'subagent', delegationDepth: 1, agentPreset: 'acn-evidence' }, agentOptions: { ...route }, signal: bounded, setup: (child) => {
       child.tools.restrict({ allow: [] }); child.tools.presentAs('native');
       child.tools.guard((execution) => !allowed(execution.name) || !EvidenceTools[execution.name].safeParse(execution.arguments).success ? '受限查证只允许工作区只读 read/grep/glob 和候选 claim list/read。' : undefined);
       for (const name of Object.keys(EvidenceTools).filter(allowed)) {
@@ -37,7 +45,9 @@ export function restrictedExplorer(ctx: Context, system: string): EvidenceExplor
         const assembly = await next();
         // 宿主在准入时会重新注入 required context；同名 scoped 空贡献阻止私有环境文本回流。
         for (const context of assembly.contexts) if (!shadowed.has(context.name)) { child.systemPrompt.context({ name: context.name, order: 0, text: '', interpolate: false }); shadowed.add(context.name); }
-        return { ...assembly, contexts: [], variables: {}, tools: assembly.tools.filter((tool) => allowed(tool.name)) };
+        const tools = assembly.tools.filter((tool) => allowed(tool.name));
+        toolDeclarations = JSON.stringify(tools);
+        return { ...assembly, contexts: [], variables: {}, tools };
       });
       child.on('agent/request', async (payload, next) => {
         bounded.throwIfAborted();
@@ -47,7 +57,18 @@ export function restrictedExplorer(ctx: Context, system: string): EvidenceExplor
           budgetExhausted = current !== null && current.model_steps >= current.limits.steps;
           stepError = error instanceof DreamValidationError ? new JobError('evidence_budget', error.message) : new JobError('evidence_step', '受限查证请求准入失败，请检查本地存储；已有回执保留。'); throw stepError;
         }
-        return next();
+        const history = payload.agent.session.deriveMessages();
+        const includesUser = history.some((message) => message.role === 'user');
+        const includesSystem = history.some((message) => message.role === 'system');
+        try {
+          const controls = outputControls(config.maxOutputTokens, model,
+            JSON.stringify(history) + (includesUser ? '' : initialInput),
+            toolDeclarations + (includesSystem ? '' : system));
+          return { ...await next(), ...controls };
+        } catch (error) {
+          if (error instanceof JobError) stepError = error;
+          throw error;
+        }
       });
       child.on('session/event', (_session, event) => {
         if (event.type !== 'turn/end') return;
@@ -61,7 +82,7 @@ export function restrictedExplorer(ctx: Context, system: string): EvidenceExplor
     bounded.addEventListener('abort', cancel, { once: true });
     try {
       bounded.throwIfAborted();
-      handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: JSON.stringify({ task: '查证候选，读取有版本的直接材料；缺少证据则结束并保持原样。不要写入或请求扩大权限。', claims, workspace_root: manifest.workspace_root, limits: manifest.limits }) }], source: { kind: 'acn-formation' } }));
+      handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: initialInput }], source: { kind: 'acn-formation' } }));
       await abortable(handle.agent.whenIdle(), bounded); bounded.throwIfAborted();
       // 不续发新请求，也不让耗尽的旧清单永远失败；父流程只使用已取得的安全回执。
       if (budgetExhausted) { await store.complete(bounded); return; }

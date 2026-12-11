@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { StructuredBackend } from '../llm/structured.js';
+import { outputControls } from '../llm/budget.js';
 import { JobError } from '../worker/types.js';
 import { structuredResponseText } from '../llm/response.js';
 declare module '@deepseek-ai/dsh-llm' { interface MessageSourceMap { 'acn-formation': { kind: 'acn-formation' } } }
@@ -9,7 +10,7 @@ declare module '@deepseek-ai/dsh-llm' { interface MessageSourceMap { 'acn-format
 export function structuredBackend(ctx: Context): StructuredBackend {
   return async (route, system, input, maxTokens, signal) => {
     signal.throwIfAborted();
-    const call = await ctx.llm.prepareCall({ ...route, maxTokens }, signal);
+    const call = await ctx.llm.prepareCall({ ...route }, signal, (controls, model) => ({ ...controls, ...outputControls(maxTokens, model, input, system) }));
     const assembler = new BlockAssembler();
     for await (const chunk of call.stream({ ...call.config, messages: [createUserMessage({ content: [{ type: 'text', text: input }], source: { kind: 'acn-formation' } })], system, signal })) { signal.throwIfAborted(); assembler.push(chunk); }
     signal.throwIfAborted();

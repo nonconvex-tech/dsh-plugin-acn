@@ -104,7 +104,7 @@ Windows 的目录名不能使用 `CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`
     llm:
       provider: ''
       model: ''
-      maxOutputTokens: 32768
+      maxOutputTokens: 131072
       timeoutMs: 600000
       structuredRetries: 5
     catalog:
@@ -156,7 +156,7 @@ Windows 的目录名不能使用 `CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`
 | `catalog.maxClaims` | 20 | 冻结目录条数上限；显式设置更大值仍有效 |
 | `catalog.maxChars` | 24000 | 目录的 Unicode 字符上限 |
 | `llm.provider` / `llm.model` | 空 | 指定后台路由；为空时形成用本会话路由，Inbox / Dream 用持久的同一知识身份下最近会话路由 |
-| `llm.maxOutputTokens` | 32768 | 后台模型输出 token 上限；显式配置优先于默认值 |
+| `llm.maxOutputTokens` | 131072 | 后台模型单次输出预算，可自行调整。沿用会话模型时也生效，实际输出受模型上限及剩余上下文限制。路由未提供输出上限时，默认设置沿用提供商的输出额度。 |
 | `llm.timeoutMs` | 600000 | 每次后台模型请求的超时毫秒数；Dream 每次尝试重新计时，不是整次整理总时限 |
 | `llm.structuredRetries` | 5 | 结构和引用校验的最大模型响应次数 |
 | `formation.recapOnCompaction` | true | 压缩后入队 Recap |

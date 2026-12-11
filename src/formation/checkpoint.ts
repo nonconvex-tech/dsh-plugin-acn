@@ -17,6 +17,7 @@ import { nowSeconds } from '../protocol/time.js';
 import { STALE_PLAN_WARNING, AnalysisChanged, analysisIsStale, claimChanges, observeApplied, sameClaim, ensureKnowledgeReady } from '../knowledge/alignment.js';
 import { newDisputes } from '../knowledge/disputes.js';
 import { StoreError } from '../store/errors.js';
+import { JobQueue } from '../worker/queue.js';
 import { JobError } from '../worker/types.js';
 import type { Claim } from '../protocol/claim.js';
 import type { JobControl } from '../worker/worker.js';
@@ -67,6 +68,13 @@ export class FormationStore {
       const state = await this.transcript.state(input.sessionId);
       if (processedThrough(state) >= input.untilSeq) return { applied: false, warnings: [], claimCount: 0, disputeCount: 0, traceCount: 0 };
       control.signal.throwIfAborted();
+      const queue = new JobQueue(this.context);
+      const job = await queue.read(input.jobId);
+      if (job && await queue.formationBlocked(job, await queue.list(), processedThrough(state))) {
+        throw new JobError('formation_blocked', '较早的区间等待处理。');
+      }
+      if (job && job.state !== 'running') throw new JobError('cancelled', '任务已取消。');
+      if (processedThrough(state) !== input.fromSeq) throw new JobError('cursor_changed', '复盘区间已变化，正在重新读取。', true);
       const { claims, disputes, usedClaimIds, warnings } = input.prepared;
       // 尚未 prepared 时可以安全重新分析，不能消耗原对话区间来掩盖并发失效。
       if (claimChanges(input.analysisClaims, claims, [], await new ClaimStore(this.context).list()).length > 0) throw new AnalysisChanged();

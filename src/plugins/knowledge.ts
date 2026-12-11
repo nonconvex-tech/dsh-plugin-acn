@@ -32,7 +32,7 @@ export const Config: Schema = Schema.object({
     routerEndpoint: Schema.string().default(''), maintainerEndpoint: Schema.string().default(''), keyEnv: Schema.string().default(''),
     timeoutMs: number(15_000), routerTimeoutMs: number(50_000), retryCount: number(3), retryBaseDelayMs: number(500), retryMaxDelayMs: number(8000),
   }),
-  llm: Schema.object({ provider: Schema.string().default(''), model: Schema.string().default(''), maxOutputTokens: number(32_768), timeoutMs: number(600_000), structuredRetries: number(5) }),
+  llm: Schema.object({ provider: Schema.string().default(''), model: Schema.string().default(''), maxOutputTokens: number(131_072), timeoutMs: number(600_000), structuredRetries: number(5) }),
   catalog: Schema.object({ maxClaims: number(20), maxChars: number(24_000) }),
   formation: Schema.object({ recapOnCompaction: boolean(true), idleRecap: boolean(true), recapMinTurns: number(10), recapMinTokens: number(100_000), recapBatchIdleMinutes: number(5), recapTailIdleMinutes: number(60), recapScanSeconds: number(30), finalizeIdleMinutes: number(0), finalizeOnDispose: boolean(false) }),
   inbox: Schema.object({ pullOnSessionStart: boolean(true), processingStaleAfterSecs: number(600) }),

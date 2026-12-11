@@ -34,15 +34,21 @@ export class TranscriptStore {
   readonly states: SessionStateStore;
   constructor(readonly context: StoreContext, private readonly maxBytes = 50 * 1024 * 1024) { this.states = new SessionStateStore(context); }
   async state(id: string): Promise<FormationState> { return FormationStateSchema.parse(await this.states.read(id) ?? {}); }
-  async read(id: string, repair = false): Promise<TranscriptEntry[]> {
+  async read(id: string, repair = false, discardThrough = -1): Promise<TranscriptEntry[]> {
     let text = '';
     try { text = await fs.readFile(this.context.paths.transcript(id), 'utf8'); }
     catch (error) { if (!hasCode(error, 'ENOENT')) throw error; }
     const complete = text.slice(0, text.lastIndexOf('\n') + 1);
-    const entries = complete.split('\n').filter(Boolean).map((line) => {
-      try { return TranscriptEntrySchema.parse(JSON.parse(line)); }
-      catch { throw new JobError('transcript', '会话投影存在损坏的完整行；请检查本地 transcript 文件后重试。'); }
-    });
+    const entries: TranscriptEntry[] = [];
+    for (const line of complete.split('\n').filter(Boolean)) {
+      try {
+        const row: unknown = JSON.parse(line);
+        // 仅确认跳过时允许丢弃有明确合法序号的旧行；无法归属区间或仍要处理的行必须完整校验。
+        if (discardThrough >= 0 && typeof row === 'object' && row !== null && 'seq' in row &&
+          typeof row.seq === 'number' && Number.isSafeInteger(row.seq) && row.seq >= 0 && row.seq <= discardThrough) continue;
+        entries.push(TranscriptEntrySchema.parse(row));
+      } catch { throw new JobError('transcript', '会话投影存在损坏的完整行；请检查本地 transcript 文件后重试。'); }
+    }
     for (let index = 1; index < entries.length; index += 1) {
       const previous = entries[index - 1]; const current = entries[index];
       if (previous !== undefined && current !== undefined && current.seq <= previous.seq) throw new JobError('transcript', '会话投影的 seq 顺序损坏；请检查本地 transcript 后重试。');
@@ -50,6 +56,7 @@ export class TranscriptStore {
     if (repair && complete !== text) { await writeTextAtomic(this.context.paths.transcript(id), complete, this.context.logger); this.context.logger.warn('Repaired incomplete transcript tail.'); }
     // 未处理数据装不下主文件时分片保存；恢复期间重复的完整行按 seq 与正文核对。
     for (const file of await this.pendingFiles(id)) {
+      if (Number(file.slice(0, -5)) <= discardThrough) continue;
       const body = await fs.readFile(join(this.context.paths.transcriptPending(id), file), 'utf8');
       let entry;
       try { entry = TranscriptEntrySchema.parse(JSON.parse(body)); }
@@ -171,14 +178,14 @@ export class TranscriptStore {
       return VersionedDocumentSchema.parse({ ...current, schemaVersion: 1, ...state });
     });
   }
-  async advance(id: string, kind: 'recap' | 'finalize', untilSeq: number): Promise<void> {
+  async advance(id: string, kind: 'recap' | 'finalize', untilSeq: number, explicitSkip = false): Promise<void> {
     await this.states.update(id, async (current) => {
       const state = FormationStateSchema.parse(current ?? {});
       state.recappedThroughSeq = Math.max(state.recappedThroughSeq, untilSeq);
       state.lastSeenSeq = Math.max(state.lastSeenSeq, untilSeq);
       if (kind === 'finalize') state.finalizedThroughSeq = Math.max(state.finalizedThroughSeq, untilSeq);
       state.completedTurns = state.completedTurns.filter((end) => end > processedThrough(state));
-      const remaining = (await this.read(id, true)).filter((entry) => entry.seq > processedThrough(state));
+      const remaining = (await this.read(id, true, explicitSkip ? untilSeq : -1)).filter((entry) => entry.seq > processedThrough(state));
       await this.materialize(id, remaining);
       return VersionedDocumentSchema.parse({ ...current, schemaVersion: 1, ...state });
     });

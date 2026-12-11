@@ -50,13 +50,20 @@ export function projectionError(error: unknown, stage: 'projection' | 'replay', 
 export class FormationCapture {
   private readonly buffers = new Map<string, Projection[]>();
   private readonly blocked = new Map<string, JobError>();
+  private readonly writes = new Map<string, Promise<void>>();
   private readonly restored = new Set<string>();
   constructor(private readonly transcript: TranscriptStore, private readonly replay?: ProjectionReplay) {}
   add(id: string, projection: Projection): void {
     const rows = this.buffers.get(id) ?? [];
     rows.push(projection); this.buffers.set(id, rows);
   }
-  async drain(id: string, retry = false): Promise<void> {
+  private serialize(id: string, action: () => Promise<void>): Promise<void> {
+    const next = (this.writes.get(id) ?? Promise.resolve()).catch(() => {}).then(action);
+    this.writes.set(id, next);
+    return next.finally(() => { if (this.writes.get(id) === next) this.writes.delete(id); });
+  }
+  drain(id: string): Promise<void> { return this.serialize(id, () => this.drainPending(id, false)); }
+  private async drainPending(id: string, retry: boolean): Promise<void> {
     const failure = this.blocked.get(id);
     if (!retry && failure !== undefined) throw failure;
     const rows = this.buffers.get(id);
@@ -71,9 +78,10 @@ export class FormationCapture {
     }
     this.buffers.delete(id); this.blocked.delete(id);
   }
-  async prepare(id: string): Promise<void> {
+  prepare(id: string): Promise<void> { return this.serialize(id, () => this.restore(id)); }
+  private async restore(id: string): Promise<void> {
     // 不让后继成功写入掩盖旧缺口；源日志重放也修复旧版本已经越过的缺失 seq。
-    await this.drain(id, true);
+    await this.drainPending(id, true);
     if (!this.restored.has(id) && this.replay !== undefined) {
       try {
         const projections = await retryFormation(() => this.replay?.(id) ?? Promise.resolve([]));

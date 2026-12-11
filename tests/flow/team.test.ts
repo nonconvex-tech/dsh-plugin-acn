@@ -17,6 +17,23 @@ import { newDraft, waitJob } from '../formation/helpers.js';
 
 const overview = { scopes: [{ scope: 'service / retries', active_claims: 2, stale_claims: 0, open_disputes: 0, resolved_disputes: 0, latest_claim_created_at: '2026-01-01T00:00:00Z' }] };
 describe('team host integration', () => {
+  it('can start and continue a legacy team chat while the router overview is still pending', async () => {
+    let finishOverview: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { finishOverview = resolve; });
+    const server = await teamServer(async (request) => {
+      if (request.path.endsWith('/overview')) await gate;
+      return { body: overview };
+    });
+    const adapter = new ScriptAdapter([textResponse('First reply'), textResponse('Second reply')]);
+    const flow = await flowHarness(adapter, { config: { team: { routerEndpoint: server.endpoint, maintainerEndpoint: server.endpoint, retryCount: 0 } } });
+    try {
+      const agent = await flow.create();
+      await turn(agent);
+      await turn(agent);
+      expect(adapter.requests).toHaveLength(2);
+      expect(server.requests.some((request) => request.path.endsWith('/overview'))).toBe(true);
+    } finally { finishOverview(); await flow.close(); await server.close(); }
+  });
   it('offers consult_router only in team mode, exposes candidate bodies without retrieval debug, and records only returned sources', async () => {
     const candidate = sampleClaim({ id: ClaimIdSchema.parse('claim_11111111'), holder: AgentIdSchema.parse('agent-b') });
     const server = await teamServer((request) => request.path.endsWith('/overview') ? { body: overview } : request.path === '/health' ? { body: { status: 'ok', team_auth_enabled: false } } : { body: { candidate_claims: [candidate], disputes: [], retrieval_debug: { mode: 'scope', failed_paths: [], error_summaries: [] } } });

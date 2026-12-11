@@ -21,14 +21,15 @@ export async function apply(ctx: Context): Promise<void> {
   if (!knowledge.active) return;
   const render = await loadPromptRenderer();
   const sessions = new KnowledgeSessions(knowledge);
+  ctx.effect(() => () => sessions.stopOverviews());
   const pending = new Map<string, { sessionId: string; notice: ChangeAdmission }>();
   // 基线 persona 为 0、policy 为 500/600、首个工具段为 800，700/710 位于其间。
   ctx.systemPrompt.section({ name: 'acn:knowledge', order: 700, interpolate: false, text: ({ agent }) => agent !== undefined && !sessionAllowed(ctx, knowledge.config, agent.session.header) ? '' : render('knowledge.j2', { agent_id: knowledge.agentId, team: knowledge.mode === 'team' }) });
   ctx.systemPrompt.section({ name: 'acn:claim-catalog', order: 710, interpolate: false, text: ({ agent }) => agent === undefined || !sessionAllowed(ctx, knowledge.config, agent.session.header) ? '' : sessions.catalog(agent.session.id) });
-  ctx.effect(() => ctx.acnRuntime.registerBaseline((id, fetchOverview) => sessions.freeze(id, 'clear', undefined, fetchOverview), (header) => sessionAllowed(ctx, knowledge.config, header) ? { 'acn:knowledge': render('knowledge.j2', { agent_id: knowledge.agentId, team: knowledge.mode === 'team' }), 'acn:claim-catalog': sessions.catalog(header.id) } : { 'acn:knowledge': '', 'acn:claim-catalog': '' }));
+  ctx.effect(() => ctx.acnRuntime.registerBaseline((id, fetchOverview, signal) => sessions.freeze(id, 'clear', undefined, fetchOverview, signal), (header) => sessionAllowed(ctx, knowledge.config, header) ? { 'acn:knowledge': render('knowledge.j2', { agent_id: knowledge.agentId, team: knowledge.mode === 'team' }), 'acn:claim-catalog': sessions.catalog(header.id) } : { 'acn:knowledge': '', 'acn:claim-catalog': '' }));
   ctx.on('agent/created', async ({ agent, source, signal }) => {
     if (!sessionAllowed(ctx, knowledge.config, agent.session.header) || isEvidenceAgent(agent.session.header)) return;
-    await sessions.freeze(agent.session.id, source, agent.session.header.parentSession, true, signal);
+    await sessions.freeze(agent.session.id, source, agent.session.header.parentSession, 'background', signal);
   });
   ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
     if (isEvidenceAgent(agent.session.header) || !sessionAllowed(ctx, knowledge.config, agent.session.header)) return next();
@@ -53,7 +54,7 @@ export async function apply(ctx: Context): Promise<void> {
     if (status === 'idle') for (const [id, admission] of pending) if (admission.sessionId === agent.session.id) pending.delete(id);
   });
   ctx.on('agent/disposed', ({ agent }) => { void sessions.forget(agent.session.id).catch(() => { knowledge.logger.warn('Could not finish session Claim state cleanup.'); }); });
-  for (const agent of ctx.agents.list()) if (sessionAllowed(ctx, knowledge.config, agent.session.header) && !isEvidenceAgent(agent.session.header)) await sessions.freeze(agent.session.id, 'resume', agent.session.header.parentSession);
+  for (const agent of ctx.agents.list()) if (sessionAllowed(ctx, knowledge.config, agent.session.header) && !isEvidenceAgent(agent.session.header)) await sessions.freeze(agent.session.id, 'resume', agent.session.header.parentSession, 'background');
   ctx.effect(() => () => sessions.flush());
 }
 export default { name, inject, apply };

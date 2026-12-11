@@ -25,6 +25,23 @@ describe('autonomous Dream host boundaries', () => {
       expect(JSON.stringify(adapter.requests[1]?.messages)).toContain('上一条总结没有完成 Dream');
     } finally { await f.close(); }
   });
+  it('decreases the output budget when a tool result grows the next request', async () => {
+    const adapter = new ScriptAdapter([toolResponse('read', 'read_claim', { id: sampleClaim().id }), finishDream()]);
+    vi.spyOn(adapter, 'resolveModel').mockImplementation((provider, model) => Promise.resolve({
+      provider, id: model, name: model, context: { contextWindow: 64000 }, defaultMaxTokens: 64000,
+    }));
+    const f = await flowHarness(adapter, { dream: true, config: { llm: { provider: 'mock', model: 'mock' } } });
+    try {
+      await new ClaimStore(f.knowledge.context()).write({ ...f.claim, statement: 'documented '.repeat(1600) });
+      const job = await f.ctx.acnDream.request();
+      const worker = f.knowledge.jobs; if (!worker) throw new Error('Missing worker.');
+      const settled = await waitJob(worker.queue, job.id);
+      expect(adapter.requests.length, JSON.stringify(settled.result)).toBe(2);
+      const [first, second] = adapter.requests;
+      expect(first?.maxTokens).toBeLessThan(64000);
+      expect(second?.maxTokens).toBeLessThan(first?.maxTokens ?? 0);
+    } finally { await f.close(); }
+  });
   it('limits ordinary text protocol repairs to two attempts before a visible failure', async () => {
     const adapter = new ScriptAdapter([textResponse('notes 1'), textResponse('notes 2'), textResponse('notes 3')]);
     const f = await flowHarness(adapter, { dream: true, config: { llm: { provider: 'mock', model: 'mock' } } });
@@ -144,8 +161,15 @@ describe('autonomous Dream host boundaries', () => {
   });
   it('gives each model attempt a fresh deadline and ignores an expired deadline from an earlier completed request', async () => {
     const timeoutMs = 10_001; const deadlines: AbortController[] = []; const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
-    const adapter = new ScriptAdapter([toolResponse('read', 'read_claim', { id: 'claim_00000001' }), () => {
-      expect(deadlines).toHaveLength(2); deadlines[0]?.abort(new DOMException('Earlier request deadline.', 'TimeoutError')); return finishDream();
+    let firstRequest: AbortController | undefined;
+    const adapter = new ScriptAdapter([() => {
+      firstRequest = deadlines.at(-1);
+      return toolResponse('read', 'read_claim', { id: 'claim_00000001' });
+    }, () => {
+      if (!firstRequest) throw new Error('Missing first request deadline');
+      expect(deadlines.at(-1)).not.toBe(firstRequest);
+      firstRequest.abort(new DOMException('Earlier request deadline.', 'TimeoutError'));
+      return finishDream();
     }]);
     const f = await flowHarness(adapter, { dream: true, config: { llm: { provider: 'mock', model: 'mock', timeoutMs } } });
     const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => { if (ms !== timeoutMs) return nativeTimeout(ms); const deadline = new AbortController(); deadlines.push(deadline); return deadline.signal; });

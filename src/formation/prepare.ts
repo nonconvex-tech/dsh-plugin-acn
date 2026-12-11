@@ -10,7 +10,7 @@ import { validateClaimText } from '../knowledge/safety.js';
 import { FormationValidationError, RecapOutputSchema } from './schema.js';
 
 export interface PreparedFormation { claims: Claim[]; disputes: Dispute[]; usedClaimIds: ClaimId[]; warnings: string[]; syncClaims?: Claim[] }
-export interface PreparationVisibility { directClaims?: readonly Claim[]; editableDeprecatedIds?: ReadonlySet<ClaimId> }
+export interface PreparationVisibility { occupiedIds?: ReadonlySet<string>; directClaims?: readonly Claim[]; editableDeprecatedIds?: ReadonlySet<ClaimId> }
 function requireValid(condition: boolean, message: string): asserts condition { if (!condition) throw new FormationValidationError(message); }
 // 只从本次已过滤投影提取完整合法 ID；不继承已消费区间或私有工具的引用权限。
 export function recapClaimIds(texts: readonly string[]): ClaimId[] {
@@ -20,6 +20,7 @@ export function prepareFormation(raw: unknown, agentId: AgentId, local: readonly
   const output = RecapOutputSchema.parse(raw);
   const placeholders = new Map<string, string>();
   const occupied = new Set([...local, ...visibility.directClaims ?? []].map((claim) => String(claim.id)));
+  for (const id of visibility.occupiedIds ?? []) occupied.add(id);
   function reserve(make: () => string): string {
     for (let attempt = 0; attempt < 8; attempt += 1) { const id = make(); if (!occupied.has(id)) { occupied.add(id); return id; } }
     throw new FormationValidationError('生成 ID 冲突，请重试本批复盘。');

@@ -47,8 +47,9 @@ export class DurableWorker {
   }
   async enqueue(kind: JobKind, payload: Job['payload'], sessionId?: string): Promise<Job> {
     const job = await this.queue.enqueue(kind, payload, sessionId);
-    if (this.canRun(job) && this.active?.job.kind === 'dream' && !this.active.prepared && jobPriority[kind] < jobPriority.dream) this.active.abort.abort(new DreamYield());
-    if (this.canRun(job) && kind === 'finalize' && this.active?.job.kind === 'recap' && this.active.job.sessionId === sessionId && !this.active.prepared) this.active.abort.abort(new Preempted());
+    const mayPreempt = this.active && !this.active.prepared && this.canRun(job) && !await this.queue.formationBlocked(job, await this.queue.list());
+    if (mayPreempt && this.active?.job.kind === 'dream' && !this.active.prepared && jobPriority[kind] < jobPriority.dream) this.active.abort.abort(new DreamYield());
+    if (mayPreempt && kind === 'finalize' && this.active?.job.kind === 'recap' && this.queue.covers(job, this.active.job) && this.active.job.sessionId === sessionId && !this.active.prepared) this.active.abort.abort(new Preempted());
     this.wake(true); return job;
   }
   async retry(id: string): Promise<Job> { const job = await this.queue.retry(id); this.wake(true); return job; }
@@ -80,12 +81,21 @@ export class DurableWorker {
       // 其他进程也会排入高优先级任务或暂停 Dream；模型等待期间轮询共享状态。
       let checking = false;
       const monitor = setInterval(() => {
-        if (checking || active.prepared || job.kind !== 'recap' && job.kind !== 'dream') return;
+        if (checking || active.prepared || job.kind !== 'recap' && job.kind !== 'finalize' && job.kind !== 'dream') return;
         checking = true;
-        void this.queue.list().then((jobs) => {
-          if (job.kind === 'recap' && jobs.some((candidate) => candidate.kind === 'finalize' && candidate.sessionId === job.sessionId && this.canRun(candidate))) active.abort.abort(new Preempted());
+        void this.queue.list().then(async (jobs) => {
+          if ((job.kind === 'recap' || job.kind === 'finalize') && jobs.some((row) => row.id === job.id && (row.state !== 'running' || row.updatedAt !== job.updatedAt))) active.abort.abort(new JobError('cancelled', '复盘已取消。'));
+          if (job.kind === 'recap' || job.kind === 'dream') {
+            for (const candidate of jobs) {
+              const preempts = job.kind === 'dream' ? jobPriority[candidate.kind] < jobPriority.dream :
+                candidate.kind === 'finalize' && candidate.sessionId === job.sessionId && this.queue.covers(candidate, job);
+              if (preempts && this.canRun(candidate) && !await this.queue.formationBlocked(candidate, jobs)) {
+                active.abort.abort(job.kind === 'dream' ? new DreamYield() : new Preempted());
+                break;
+              }
+            }
+          }
           if (job.kind === 'dream' && jobs.some((candidate) => candidate.id === job.id && candidate.payload['paused'] === true)) active.abort.abort(new DreamStopped());
-          if (job.kind === 'dream' && jobs.some((candidate) => this.canRun(candidate) && jobPriority[candidate.kind] < jobPriority.dream)) active.abort.abort(new DreamYield());
         }).catch(() => { active.abort.abort(new JobError('storage', 'Cannot inspect preemption queue.')); }).finally(() => { checking = false; });
       }, this.options.pollMs ?? 1000);
       monitor.unref();
@@ -97,7 +107,7 @@ export class DurableWorker {
         const reason: unknown = active.abort.signal.aborted ? active.abort.signal.reason : error;
         if (active.prepared) await this.queue.settle(job, job.attempts < 5 ? 'queued' : 'failed', { lastErrorKind: 'storage', lastError: '本地提交待 checkpoint 恢复；请检查存储后重试任务。', nextRunAt: Date.now() + 1000 });
         else if (reason instanceof DreamStopped || reason instanceof DreamYield) await this.queue.settle(job, 'queued', { attempts: Math.max(0, job.attempts - 1) });
-        else if (this.closed || reason instanceof JobError && reason.kind === 'suspended') await this.queue.settle(job, 'queued');
+        else if (this.closed || reason instanceof JobError && ['suspended', 'formation_blocked'].includes(reason.kind)) await this.queue.settle(job, 'queued');
         else if (reason instanceof Preempted) await this.queue.settle(job, 'succeeded', { result: { skipped: 'superseded' } });
         else {
           const retryable = reason instanceof JobError && reason.retryable && job.attempts < 5;

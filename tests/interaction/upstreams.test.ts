@@ -1,6 +1,8 @@
 // 真实宿主覆盖多份单人配置、默认预选、统一目录隔离与运行中客户端的生效边界。
 import fs from 'node:fs/promises';
 import { join } from 'node:path';
+import { SessionStateStore } from '../../src/store/session-state.js';
+import { deferred } from '../dream/helpers.js';
 import { describe, expect, it, vi } from 'vitest';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
@@ -8,7 +10,7 @@ import { assembleContextFor } from '@deepseek-ai/dsh-agent';
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials';
 import { flowHarness, turn, callTool } from '../flow/harness.js';
 import { ScriptAdapter, textResponse } from '../flow/adapter.js';
-import { KnowledgeSessions } from '../../src/knowledge/sessions.js';
+import { KnowledgeSessions, KnowledgeSessionStateSchema } from '../../src/knowledge/sessions.js';
 import { InboxStore } from '../../src/store/inbox.js';
 import { inboxMessage, emptyInternalize, teamServer } from '../team/helpers.js';
 import { resolveConfig, UpstreamSchema } from '../../src/config.js';
@@ -61,12 +63,157 @@ describe('upstream selection and ownership', () => {
     const flow = await flowHarness(adapter, { inbox: true, config: { ...configuration(), upstreams: { coding: { ...solo('开发'), routerEndpoint: server.endpoint, maintainerEndpoint: server.endpoint, timeoutMs: 200 } }, team: { retryCount: 0 } } });
     try {
       const agent = await flow.create(); const pool = flow.ctx.acnRuntime;
-      expect(pool.view(agent.session.header)).toMatchObject({ key: 'coding', phase: 'failed', available: true, needsPreparation: false });
+      await vi.waitFor(() => expect(pool.view(agent.session.header)).toMatchObject({ key: 'coding', phase: 'failed', available: true, needsPreparation: false }));
       await turn(agent); expect(adapter.requests).toHaveLength(1);
       failed = false; await pool.sync(agent.session.header);
       expect(pool.view(agent.session.header)).toMatchObject({ phase: 'ready', key: 'coding' });
       await turn(agent); expect(adapter.requests).toHaveLength(2);
     } finally { await flow.close(); await server.close(); }
+  });
+  it('keeps the active Dream workspace when a disposed session finishes its pull', async () => {
+    const gate = deferred();
+    let pulls = 0;
+    const server = await teamServer(async ({ path }) => {
+      if (path === '/inbox/pull' && ++pulls === 1) await gate.promise;
+      return response(path);
+    });
+    const flow = await flowHarness(new ScriptAdapter([]), { inbox: true, config: { ...configuration(),
+      upstreams: { coding: { ...solo('Example'), routerEndpoint: server.endpoint, maintainerEndpoint: server.endpoint } } } });
+    try {
+      const create = (id: string) => flow.ctx.agents.create({
+        sessionId: SessionId(id), meta: { cwd: join(flow.root, id) }, agentOptions: { provider: 'mock', model: 'mock' },
+      });
+      const first = await create('first');
+      await vi.waitFor(() => expect(pulls).toBe(1));
+      const pool = flow.ctx.acnRuntime;
+      const workspace = (await pool.knowledge(first.agent.session.header)).context().paths.dreamWorkspace;
+      const pending = pool.sync(first.agent.session.header);
+      await first.dispose();
+      const second = await create('second');
+      try {
+        expect(await fs.readFile(workspace, 'utf8')).toContain(join(flow.root, 'second'));
+        gate.resolve();
+        await pending;
+        expect(await fs.readFile(workspace, 'utf8')).toContain(join(flow.root, 'second'));
+      } finally { await second.dispose(); }
+    } finally { gate.resolve(); await flow.close(); await server.close(); }
+  });
+  it('drops a disposed manual sync while its final catalog refresh is pending', async () => {
+    const started = deferred();
+    const gate = deferred();
+    const team = await teamServer(({ path }) => response(path));
+    const flow = await flowHarness(new ScriptAdapter([]), { inbox: true, config: { ...configuration(), inbox: { pullOnSessionStart: false },
+      upstreams: { coding: { ...solo('Example'), routerEndpoint: team.endpoint, maintainerEndpoint: team.endpoint } } } });
+    const create = (id: string) => flow.ctx.agents.create({ sessionId: SessionId(id), meta: { cwd: join(flow.root, id) }, agentOptions: { provider: 'mock', model: 'mock' } });
+    const first = await create('first');
+    const pool = flow.ctx.acnRuntime;
+    const target = first.agent.session.header;
+    const path = (await pool.knowledge(target)).context().paths.dreamWorkspace;
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const freeze = KnowledgeSessions.prototype.freeze;
+    const spy = vi.spyOn(KnowledgeSessions.prototype, 'freeze').mockImplementation(async function (this: KnowledgeSessions, ...args) {
+      if (args[0] === 'first' && args[1] === 'clear') { started.resolve(); await gate.promise; }
+      await freeze.apply(this, args);
+    });
+    const pending = pool.sync(target);
+    try {
+      await started.promise;
+      await first.dispose();
+      const second = await create('second');
+      try {
+        expect(await fs.readFile(path, 'utf8')).toContain(join(flow.root, 'second'));
+        gate.resolve();
+        await pending;
+        expect(await fs.readFile(path, 'utf8')).toContain(join(flow.root, 'second'));
+      } finally { await second.dispose(); }
+    } finally { gate.resolve(); spy.mockRestore(); await flow.close(); await team.close(); }
+  });
+  it('delivers the late Router overview to its session without resetting Claim admission', async () => {
+    const router = deferred();
+    const inbox = deferred();
+    const scope = 'LATE_SCOPE_FOR_FIRST';
+    const server = await teamServer(async ({ path }) => {
+      if (path.endsWith('/overview')) {
+        await router.promise;
+        return { body: { scopes: [{ scope, active_claims: 1, stale_claims: 0, open_disputes: 0, resolved_disputes: 0, latest_claim_created_at: '2026-01-01T00:00:00Z' }] } };
+      }
+      if (path === '/inbox/pull') await inbox.promise;
+      return response(path);
+    });
+    const adapter = new ScriptAdapter([textResponse('First.'), textResponse('Second.')]);
+    const flow = await flowHarness(adapter, { inbox: true, config: { ...configuration(),
+      upstreams: { coding: { ...solo('Example'), routerEndpoint: server.endpoint, maintainerEndpoint: server.endpoint } } } });
+    try {
+      const agent = await flow.create();
+      const knowledge = await flow.ctx.acnRuntime.knowledge(agent.session.header);
+      const store = new SessionStateStore(knowledge.context());
+      await vi.waitFor(() => expect(server.requests.some(({ path }) => path.endsWith('/overview'))).toBe(true));
+      await new ClaimStore(knowledge.context()).write(sampleClaim({ name: 'ADMITTED_CLAIM' }));
+      await turn(agent);
+      expect(JSON.stringify(adapter.requests[0])).not.toContain(scope);
+      await vi.waitFor(async () => expect((await store.read(agent.session.id))?.knownClaims).toHaveProperty('claim_00000001'));
+      const before = await store.read(agent.session.id);
+      router.resolve();
+      await vi.waitFor(() => expect(server.requests.some(({ path }) => path === '/inbox/pull')).toBe(true));
+      await turn(agent);
+      expect(JSON.stringify(adapter.requests[1])).toContain(scope);
+      const after = await store.read(agent.session.id);
+      expect(after?.lastNotifiedVersion).toEqual(before?.lastNotifiedVersion);
+      expect(after?.knownClaims).toEqual(before?.knownClaims);
+      const frozen = KnowledgeSessionStateSchema.parse(before).catalog;
+      const updated = KnowledgeSessionStateSchema.parse(after).catalog;
+      expect(frozen?.baseline).toEqual({});
+      expect(updated?.scopeOverview).toContain(scope);
+      expect({ ...updated, scopeOverview: frozen?.scopeOverview }).toEqual({ ...frozen, scopeOverview: frozen?.scopeOverview });
+      expect(server.requests.filter(({ path }) => path.endsWith('/overview'))).toHaveLength(1);
+    } finally { router.resolve(); inbox.resolve(); await flow.close(); await server.close(); }
+  });
+  it.each([true, false])('waits for the manual inbox pull only on first send (established=%s)', async (established) => {
+    const inbox = deferred();
+    const server = await teamServer(async ({ path }) => {
+      if (path === '/inbox/pull') await inbox.promise;
+      return response(path);
+    });
+    const adapter = new ScriptAdapter([textResponse('First.'), textResponse('Second.')]);
+    const flow = await flowHarness(adapter, { inbox: true, config: { ...configuration(), inbox: { pullOnSessionStart: false },
+      upstreams: { coding: { ...solo('Example'), routerEndpoint: server.endpoint, maintainerEndpoint: server.endpoint } } } });
+    const pending: Promise<void>[] = [];
+    try {
+      const agent = await flow.create();
+      if (established) await turn(agent);
+      const pool = flow.ctx.acnRuntime;
+      pending.push(pool.sync(agent.session.header));
+      pending.push(turn(agent));
+      await vi.waitFor(() => expect(server.requests.some(({ path }) => path === '/inbox/pull')).toBe(true));
+      if (established) await vi.waitFor(() => expect(adapter.requests).toHaveLength(2));
+      else expect(adapter.requests).toHaveLength(0);
+      inbox.resolve();
+      await Promise.all(pending);
+      expect(adapter.requests).toHaveLength(established ? 2 : 1);
+    } finally {
+      inbox.resolve();
+      await Promise.allSettled(pending);
+      await flow.close();
+      await server.close();
+    }
+  });
+  it('continues two foreground turns while an automatic team pull is still waiting', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const server = await teamServer(async (request) => {
+      if (request.path === '/inbox/pull') await gate;
+      return response(request.path);
+    });
+    const adapter = new ScriptAdapter([textResponse('First reply.'), textResponse('Second reply.')]);
+    const flow = await flowHarness(adapter, { inbox: true, config: { ...configuration(),
+      upstreams: { coding: { ...solo('Example'), routerEndpoint: server.endpoint, maintainerEndpoint: server.endpoint, timeoutMs: 30_000 } } } });
+    try {
+      const agent = await flow.create();
+      await vi.waitFor(() => expect(server.requests.some((request) => request.path === '/inbox/pull')).toBe(true));
+      await turn(agent);
+      await turn(agent);
+      expect(adapter.requests).toHaveLength(2);
+    } finally { release(); await flow.close(); await server.close(); }
   });
   it('retains solo knowledge when connecting the same upstream and never backfills it', async () => {
     const server = await teamServer((request) => response(request.path));

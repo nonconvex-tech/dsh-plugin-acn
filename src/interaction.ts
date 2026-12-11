@@ -22,7 +22,7 @@ export const ActivitySchema = z.object({
   warnings: z.array(z.string()).optional(), budgetLimited: z.boolean().optional(), requiresAttention: z.boolean().optional(),
   incompleteCandidates: z.array(z.object({ groupId: z.string(), claimIds: z.array(ClaimIdSchema), reason: z.string() })).optional(),
   entityIds: z.array(z.union([ClaimIdSchema, DisputeIdSchema, TraceIdSchema])).optional(),
-  entityId: z.string().optional(), retryable: z.boolean().optional(), acknowledged: z.boolean().optional(),
+  entityId: z.string().optional(), untilSeq: z.number().int().optional(), retryable: z.boolean().optional(), acknowledged: z.boolean().optional(),
   reportPath: z.string().optional(), phase: z.enum(['exploration', 'wrap_up', 'finished']).optional(),
 });
 export type Activity = z.infer<typeof ActivitySchema>;
@@ -45,6 +45,8 @@ export const InteractionRequestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('open_directory'), path: z.string().trim().min(1).max(32767) }),
   z.object({ action: z.literal('retry_delivery'), key: z.string() }),
   z.object({ action: z.literal('dream_again'), key: z.string(), id: z.string() }),
+  z.object({ action: z.literal('cancel_recap'), key: z.string(), id: z.string(), version: z.number().int() }),
+  z.object({ action: z.literal('skip_recap'), key: z.string(), id: z.string(), version: z.number().int() }),
   z.object({ action: z.literal('retry'), key: z.string(), id: z.string() }),
   z.object({ action: z.literal('ack'), key: z.string(), id: z.string(), version: z.number().int().nonnegative() }),
   z.object({ action: z.literal('recap'), sessionId: z.string() }),

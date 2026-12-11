@@ -1,4 +1,6 @@
 // 队列的短事务使用独立文件锁；持锁期间不执行任务或调用模型。
+import { FormationStore } from '../formation/checkpoint.js';
+import { processedThrough, TranscriptStore } from '../formation/transcript.js';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -27,6 +29,11 @@ export class JobQueue {
     // 已移除的旧任务保留原文件，不加载、不执行，也不阻塞现有知识任务。
     const value = await readYamlOr(this.context.paths.job(id), z.preprocess((value) => typeof value === 'object' && value !== null && 'kind' in value && value.kind === 'memory_review' ? null : value, JobSchema.nullable()), () => null);
     if (value !== null && value.id !== id) throw new StoreError('decode', 'Job ID differs from its filename.');
+    // 旧 retry() 保留 createdAt、刷新 updatedAt，并清零 attempts 和退避。领取时将识别出的意图一并持久化。
+    if (value && (value.kind === 'recap' || value.kind === 'finalize') && value.state === 'queued' &&
+      value.payload['explicitRetry'] === undefined && value.attempts === 0 && value.updatedAt > value.createdAt && value.nextRunAt === undefined) {
+      value.payload['explicitRetry'] = true;
+    }
     return value;
   }
   private write(job: Job): Promise<void> { return writeYamlAtomic(this.context.paths.job(job.id), job, JobSchema, this.context.logger); }
@@ -37,20 +44,63 @@ export class JobQueue {
       if (kind === 'dream') { const pending = jobs.find((job) => job.kind === kind && (job.state === 'queued' || job.state === 'running')); if (pending !== undefined) return pending; }
       const same = jobs.find((job) => job.kind === kind && job.sessionId === sessionId && job.state === 'queued' && JSON.stringify(job.payload) === JSON.stringify(payload));
       if (same !== undefined) return same;
-      if (kind === 'finalize') for (const job of jobs) {
-        if (job.kind === 'recap' && job.sessionId === sessionId && job.state === 'queued') await this.write({ ...job, state: 'succeeded', updatedAt: Date.now(), result: { skipped: 'superseded' } });
-      }
       const now = Date.now();
       const job = JobSchema.parse({ schemaVersion: 1, id: randomUUID(), kind, ...(sessionId === undefined ? {} : { sessionId }), payload, state: 'queued', attempts: 0, createdAt: now, updatedAt: now, ordinal: Math.max(0, ...jobs.map((job) => job.ordinal ?? 0)) + 1 });
+      // 收尾任务持久化后才可替代它实际覆盖、且当前可处理的复盘。
       await this.write(job);
+      if (kind === 'finalize' && !await this.formationBlocked(job, jobs)) {
+        for (const previous of jobs) {
+          if (previous.kind !== 'recap' || previous.sessionId !== sessionId || previous.state !== 'queued') continue;
+          if (!this.covers(job, previous)) continue;
+          await this.write({ ...previous, state: 'succeeded', updatedAt: now, result: { skipped: 'superseded' } });
+        }
+      }
       return job;
     });
   }
   recoverRunning(): Promise<void> { return this.locked(async () => {
     for (const job of await this.list()) if (job.state === 'running') await this.write({ ...job, state: 'queued', updatedAt: Date.now() });
   }); }
+  covers(covering: Job, covered: Job): boolean {
+    const end = covering.payload['untilSeq'];
+    const previous = covered.payload['untilSeq'];
+    return typeof end !== 'number' || typeof previous !== 'number' || end >= previous;
+  }
+  async formationBlocked(job: Job, all: readonly Job[], cursor?: number): Promise<boolean> {
+    if (!job.sessionId || job.kind !== 'recap' && job.kind !== 'finalize') return false;
+    const until = job.payload['untilSeq'];
+    if (typeof until !== 'number') return false;
+    const barriers = all.filter((row) => row.id !== job.id && row.sessionId === job.sessionId &&
+      (row.kind === 'recap' || row.kind === 'finalize') && ['cancelled', 'failed', 'skipping'].includes(row.state) &&
+      typeof row.payload['untilSeq'] === 'number' && (row.state === 'skipping' || row.payload['untilSeq'] < until || row.payload['untilSeq'] === until && job.payload['explicitRetry'] !== true));
+    if (!barriers.length) return false;
+    if (barriers.some((row) => row.state === 'skipping')) return true;
+    try {
+      const through = cursor ?? processedThrough(await new TranscriptStore(this.context).state(job.sessionId));
+      return barriers.some((row) => Number(row.payload['untilSeq']) > through);
+    } catch (error) {
+      if (!(error instanceof StoreError || error instanceof z.ZodError)) throw error;
+      return true;
+    }
+  }
   claim(kinds: ReadonlySet<JobKind>): Promise<Job | null> { return this.locked(async () => {
-    const now = Date.now(); const jobs = (await this.list()).filter((job) => runnableJob(job, kinds, now));
+    const now = Date.now();
+    const all = await this.list();
+    // 写入跳过意图之后才移动游标。按 queue → knowledge → session 的顺序恢复中断的操作。
+    for (const job of all) if (job.state === 'skipping') {
+      if ((job.nextRunAt ?? 0) > now) continue;
+      try {
+        await withFileLock(this.context.paths.knowledgeLock, () => this.finishSkip(job), { timeoutMs: this.context.lockTimeoutMs });
+        job.state = 'skipped';
+      } catch {
+        // 保留跳过意图；一个会话的存储故障不应占住整个队列。
+        await this.write({ ...job, nextRunAt: now + 60_000, lastErrorKind: 'storage', lastError: '跳过操作等待本地存储恢复。' });
+      }
+    }
+    const jobs: Job[] = [];
+    for (const job of all) {
+      if (runnableJob(job, kinds, now) && !await this.formationBlocked(job, all)) jobs.push(job);
+    }
     jobs.sort((a, b) => jobPriority[a.kind] - jobPriority[b.kind] || (a.ordinal !== undefined && b.ordinal !== undefined ? a.ordinal - b.ordinal : a.createdAt - b.createdAt) || a.id.localeCompare(b.id));
     const first = jobs[0];
     if (first === undefined) return null;
@@ -60,10 +110,50 @@ export class JobQueue {
   }); }
   settle(job: Job, state: Job['state'], details: Partial<Pick<Job, 'lastError' | 'lastErrorKind' | 'nextRunAt' | 'result' | 'attempts'>> = {}): Promise<void> { return this.locked(async () => {
     const current = await this.read(job.id);
+    if (job.state === 'running' && (job.kind === 'recap' || job.kind === 'finalize') &&
+      current && (current.state !== 'running' || current.updatedAt !== job.updatedAt)) return;
+    if (current?.state === 'cancelled' || current?.state === 'skipping' || current?.state === 'skipped' || current?.state === 'queued' && job.state === 'running') return;
     const next = { ...job, payload: current?.payload ?? job.payload, state, updatedAt: Date.now() };
     delete next.lastError; delete next.lastErrorKind; delete next.nextRunAt; delete next.result;
     await this.write({ ...next, ...details });
   }); }
+  async controlFormation(id: string, action: 'cancel_recap' | 'skip_recap', version: number): Promise<void> {
+    const store = new FormationStore(this.context);
+    await this.locked(() => withFileLock(this.context.paths.knowledgeLock, async () => {
+      const job = await this.read(id);
+      if (!job?.sessionId || (job.kind !== 'recap' && job.kind !== 'finalize') || job.updatedAt !== version) throw new JobError('validation', '任务已变化，请刷新后重试。');
+      const until = job.payload['untilSeq'];
+      if (typeof until !== 'number' || !Number.isSafeInteger(until) || until < 0) throw new JobError('validation', '任务区间无效。');
+      const checkpoint = await store.read(job.sessionId);
+      if (checkpoint?.jobId === id) throw new JobError('validation', '任务已开始提交，请刷新查看结果。');
+      if (action === 'cancel_recap') {
+        if (!['running', 'queued', 'failed'].includes(job.state)) throw new JobError('validation', '任务已结束。');
+        const next: Job = { ...job, state: 'cancelled', updatedAt: Math.max(Date.now(), job.updatedAt + 1) };
+        delete next.lastError; delete next.lastErrorKind; delete next.nextRunAt;
+        await this.write(next);
+      } else {
+        if (!['failed', 'cancelled'].includes(job.state)) throw new JobError('validation', '请先取消任务。');
+        const cursor = processedThrough(await store.transcript.state(job.sessionId));
+        if (checkpoint?.status === 'prepared' && checkpoint.fromSeq < until && checkpoint.untilSeq > cursor) throw new JobError('validation', '此区间的知识正在提交，请稍后刷新。');
+        const earlier = (await this.list()).some((row) => row.id !== id && row.sessionId === job.sessionId && (row.kind === 'recap' || row.kind === 'finalize') &&
+          ['failed', 'cancelled', 'skipping', 'running', 'queued'].includes(row.state) && typeof row.payload['untilSeq'] === 'number' && row.payload['untilSeq'] > cursor && row.payload['untilSeq'] < until);
+        if (earlier) throw new JobError('validation', '请先处理此会话中较早的区间。');
+        const intent: Job = { ...job, state: 'skipping', updatedAt: Math.max(Date.now(), job.updatedAt + 1) };
+        delete intent.lastError; delete intent.lastErrorKind; delete intent.nextRunAt;
+        await this.write(intent);
+        await this.finishSkip(intent);
+      }
+    }, { timeoutMs: this.context.lockTimeoutMs }));
+  }
+  private async finishSkip(job: Job): Promise<void> {
+    const until = job.payload['untilSeq'];
+    if (!job.sessionId || (job.kind !== 'recap' && job.kind !== 'finalize') || typeof until !== 'number') throw new JobError('validation', '跳过任务缺少区间。');
+    const store = new FormationStore(this.context);
+    const transcript = store.transcript;
+    if ((await store.read(job.sessionId))?.status === 'prepared') await store.recoverLocked();
+    if (until > processedThrough(await transcript.state(job.sessionId))) await transcript.advance(job.sessionId, job.kind, until, true);
+    await this.write({ ...job, state: 'skipped', updatedAt: Math.max(Date.now(), job.updatedAt + 1) });
+  }
   pauseDream(paused: boolean): Promise<Job[]> { return this.locked(async () => {
     const result: Job[] = [];
     for (const job of await this.list()) if (job.kind === 'dream' && (job.state === 'queued' || job.state === 'running')) {
@@ -76,9 +166,10 @@ export class JobQueue {
   }); }
   retry(id: string): Promise<Job> { return this.locked(async () => {
     const job = await this.read(id);
-    if (job === null || job.state !== 'failed') throw new JobError('validation', '只能重试已失败的任务；请从 /acn-status 复制任务 ID。');
+    if (job === null || job.state !== 'failed' && job.state !== 'cancelled') throw new JobError('validation', '只能重试已失败的任务；请从 /acn-status 复制任务 ID。');
     const next: Job = { ...job, state: 'queued', attempts: 0, updatedAt: Date.now() };
     delete next.lastError; delete next.lastErrorKind; delete next.nextRunAt;
+    if (job.kind === 'recap' || job.kind === 'finalize') next.payload = { ...next.payload, explicitRetry: true };
     await this.write(next); return next;
   }); }
 }

@@ -4,9 +4,9 @@ import { resolveConfig } from '../../src/config.js';
 import { Config as HostConfig } from '../../src/plugins/knowledge.js';
 
 describe('background model output budget', () => {
-  it.each([{}, { llm: { provider: 'mock', model: 'mock' } }])('defaults to 32768 through both configuration paths: %j', (input) => {
-    expect(resolveConfig(input).llm.maxOutputTokens).toBe(32_768);
-    expect(resolveConfig(HostConfig(input)).llm.maxOutputTokens).toBe(32_768);
+  it.each([{}, { llm: { provider: 'mock', model: 'mock' } }])('defaults to 131072 through both configuration paths: %j', (input) => {
+    expect(resolveConfig(input).llm.maxOutputTokens).toBe(131_072);
+    expect(resolveConfig(HostConfig(input)).llm.maxOutputTokens).toBe(131_072);
   });
 
   it('preserves an explicitly configured smaller budget', () => {

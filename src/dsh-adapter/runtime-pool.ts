@@ -43,7 +43,7 @@ export interface Runtime {
 }
 export type RuntimeComponent = 'prompt' | 'formation' | 'inbox' | 'dream';
 declare module '@deepseek-ai/cordis' { interface Context { acnRuntime: RuntimePool } }
-type SyncState = { phase: 'ready' | 'syncing' | 'failed'; message: string; controller?: AbortController };
+type SyncState = { holdFirstTurn?: boolean; phase: 'ready' | 'syncing' | 'failed'; message: string; controller?: AbortController };
 export class RuntimePool {
   private readonly runtimes = new Map<string, Promise<Runtime>>();
   private readonly ready = new Map<string, Runtime>();
@@ -54,9 +54,9 @@ export class RuntimePool {
   private readonly instructions = new Map<string, string>();
   private render: Awaited<ReturnType<typeof loadPromptRenderer>> | undefined;
   private readonly syncs = new Map<string, SyncState>();
-  private readonly syncTasks = new Map<string, Promise<void>>();
-  private readonly baselines = new Set<(id: string, fetchOverview?: boolean) => Promise<void>>();
-  private readonly baselineRenderers = new Map<(id: string, fetchOverview?: boolean) => Promise<void>, (header: SessionHeader) => Record<string, string>>();
+  private readonly syncTasks = new Map<string, { task: Promise<void>; automatic: boolean; controller: AbortController }>();
+  private readonly baselines = new Set<(id: string, fetchOverview?: boolean, signal?: AbortSignal) => Promise<void>>();
+  private readonly baselineRenderers = new Map<(id: string, fetchOverview?: boolean, signal?: AbortSignal) => Promise<void>, (header: SessionHeader) => Record<string, string>>();
   private readonly admissions = new Map<string, { id: string; runtime: Runtime; notice: ChangeAdmission }>();
   private readonly resumed = new Set<string>();
   private readonly attached = new Map<string, string>();
@@ -141,7 +141,7 @@ export class RuntimePool {
     const key = this.key(header);
     if (!this.isBase(key)) {
       const runtime = await this.ensure(key, header.cwd, this.forSession(header));
-      return { knowledge: runtime.knowledge, formation: runtime.components.has('formation') ? runtime.formation : undefined, inbox: runtime.components.has('inbox') ? runtime.inbox : undefined, dream: runtime.components.has('dream') ? runtime.dream : undefined };
+      return { knowledge: runtime.knowledge, catalog: runtime.components.has('prompt') ? runtime.catalog : undefined, formation: runtime.components.has('formation') ? runtime.formation : undefined, inbox: runtime.components.has('inbox') ? runtime.inbox : undefined, dream: runtime.components.has('dream') ? runtime.dream : undefined };
     }
     return { knowledge: this.base, formation: this.ctx.get('acnFormation'), inbox: this.ctx.get('acnInbox'), dream: this.ctx.get('acnDream') };
   }
@@ -158,7 +158,7 @@ export class RuntimePool {
     const runtime = await this.ensure(key);
     return runtime.components.has('dream') ? runtime.dream : undefined;
   }
-  registerBaseline(refresh: (id: string, fetchOverview?: boolean) => Promise<void>, render: (header: SessionHeader) => Record<string, string>): () => void {
+  registerBaseline(refresh: (id: string, fetchOverview?: boolean, signal?: AbortSignal) => Promise<void>, render: (header: SessionHeader) => Record<string, string>): () => void {
     this.baselines.add(refresh); this.baselineRenderers.set(refresh, render);
     return () => { this.baselines.delete(refresh); this.baselineRenderers.delete(refresh); };
   }
@@ -194,7 +194,7 @@ export class RuntimePool {
       sessionId: header.id, key, name: choices.find((item) => item.key === key)?.name ?? '选择工作配置',
       activeMode: active?.team.routerEndpoint ? 'team' : 'solo', configurationChanged, available,
       locked,
-      explicitSelection: this.selected(header) !== undefined, needsPreparation: this.syncTasks.has(header.id),
+      explicitSelection: this.selected(header) !== undefined, needsPreparation: !this.hasUser(header) && this.syncTasks.has(header.id) && !this.syncTasks.get(header.id)?.automatic,
       phase: unbound ? 'unbound' : !available ? 'blocked' : this.syncTasks.has(header.id) ? 'syncing' : state?.phase ?? (this.selected(header)?.prepared === false ? 'failed' : 'ready'), message,
       choices, defaultConnection: this.defaultFor(),
       showCompletion: this.base.config.showCompletion,
@@ -226,7 +226,7 @@ export class RuntimePool {
     return this.view(header);
   }
   async cancel(header: SessionHeader): Promise<void> {
-    const preparing = this.syncTasks.get(header.id);
+    const preparing = this.syncTasks.get(header.id)?.task;
     if (preparing === undefined) return;
     const state = this.syncs.get(header.id);
     state?.controller?.abort();
@@ -234,71 +234,72 @@ export class RuntimePool {
     await preparing;
   }
   sync(header: SessionHeader): Promise<void> {
-    if (this.syncTasks.has(header.id)) return Promise.reject(new JobError('busy', '收件同步仍在进行。'));
-    const task = this.synchronize(header);
-    this.syncTasks.set(header.id, task);
-    const finish = () => { if (this.syncTasks.get(header.id) === task) this.syncTasks.delete(header.id); };
+    return this.startSync(header, false);
+  }
+  private startSync(header: SessionHeader, automatic: boolean): Promise<void> {
+    const existing = this.syncTasks.get(header.id);
+    if (existing?.automatic) return existing.task;
+    if (existing) return Promise.reject(new JobError('busy', '收件同步仍在进行。'));
+    const controller = new AbortController();
+    const task = this.synchronize(header, automatic, controller.signal).catch((error: unknown) => {
+      if (!controller.signal.aborted) throw error;
+    });
+    this.syncTasks.set(header.id, { task, automatic, controller });
+    const finish = () => { if (this.syncTasks.get(header.id)?.task === task) this.syncTasks.delete(header.id); };
     void task.then(finish, finish);
     return task;
   }
-  private async synchronize(header: SessionHeader): Promise<void> {
-    const hadUserAtStart = this.hasUser(header);
+  private async synchronize(header: SessionHeader, automatic: boolean, lifetime: AbortSignal): Promise<void> {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, lifetime]);
+
     if (this.syncs.get(header.id)?.phase === 'syncing') throw new JobError('busy', '收件同步仍在进行。');
     const selectedKey = this.key(header);
     if (this.base.config.upstreams === undefined && this.base.mode === 'solo' && selectedKey === 'personal') throw new JobError('connection', '单人模式没有团队收件箱。');
-    const controller = new AbortController();
-    const state: SyncState = { phase: 'syncing', message: '正在同步团队收件并准备本地知识…', controller };
+    const state: SyncState = { holdFirstTurn: !automatic && !this.hasUser(header), phase: 'syncing', message: '正在同步团队收件并准备本地知识…', controller };
+    if (signal.aborted) return;
     this.syncs.set(header.id, state);
     try {
       const services = await this.service(header);
       if (services.inbox === undefined || services.knowledge.jobs === null) throw new JobError('unavailable', '收件处理器不可用，请启用对应插件组件。');
       // 首次收件可能早于首个模型请求；沿用模型时从真实会话选项准备后台路由。
-      const agent = this.ctx.agents.get(header.id);
-      if (!services.knowledge.config.llm.provider && agent !== undefined) {
-        let pending: { provider: string; model: string } | undefined;
-        let last: { provider: string; model: string } | undefined;
-        for (const event of agent.session.snapshotEvents()) {
-          if (event.type === 'model/selection') pending = { provider: event.data.provider, model: event.data.model };
-          if (event.type === 'request/header') {
-            last = { provider: event.data.header.config.provider, model: event.data.header.config.model };
-            if (pending?.provider === last.provider && pending.model === last.model) pending = undefined;
-          }
-        }
-        const route = pending ?? last ?? RouteSchema.safeParse({ provider: agent.options.provider, model: agent.options.model }).data;
-        if (route !== undefined) { const context = services.knowledge.context(); await withFileLock(`${context.paths.lastRoute}.lock`, () => writeYamlAtomic(context.paths.lastRoute, route, RouteSchema, context.logger)); }
-      }
+      await this.rememberModel(header.id, services.knowledge);
       let routerFailed = false;
       if (services.knowledge.team !== null) {
         const team = services.knowledge.team;
-        try { await team.request('router', () => team.router.overview(controller.signal)); } catch { routerFailed = true; }
+        const overview = await team.request('router', () => team.router.overview(signal)).catch(() => undefined);
+        routerFailed = overview === undefined;
+        if (automatic && overview) await services.catalog?.addOverview(header.id, overview, signal);
       }
-      const report = await services.inbox.request(controller.signal, header.id);
+      const report = await services.inbox.request(signal, header.id);
       const deadline = Date.now() + services.knowledge.config.llm.timeoutMs;
       for (;;) {
-        controller.signal.throwIfAborted();
+        signal.throwIfAborted();
         const job = (await services.knowledge.jobs.queue.list()).find((item) => item.id === report.jobId);
         if (job?.state === 'failed') throw new JobError('inbox', job.lastError ?? '收件内化失败，请检查知识模型后重试。');
         if (job?.state === 'succeeded') break;
         if (Date.now() >= deadline) throw new JobError('timeout', '收件处理仍在后台进行，请稍后重试同步并查看处理活动。');
-        await new Promise<void>((resolve) => { const finish = () => { clearTimeout(timer); controller.signal.removeEventListener('abort', finish); resolve(); }; const timer = setTimeout(finish, 100); controller.signal.addEventListener('abort', finish, { once: true }); });
+        await new Promise<void>((resolve) => { const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); resolve(); }; const timer = setTimeout(finish, 100); signal.addEventListener('abort', finish, { once: true }); });
       }
-      controller.signal.throwIfAborted();
+      signal.throwIfAborted();
       if (this.key(header) !== selectedKey) throw new JobError('superseded', '同步已被新的选择取代。');
-      controller.signal.throwIfAborted();
+      signal.throwIfAborted();
       const session = this.ctx.sessions.get(header.id); const selection = this.selected(header);
       if (session !== undefined && selection !== undefined && this.key(header) === selectedKey) appendPluginRecord(session, 'plugin:acn/team-selection', { ...selection, prepared: true });
       state.phase = routerFailed || report.warnings.length > 0 ? 'failed' : 'ready';
       state.message = [routerFailed ? 'Router 概览暂不可用。' : '', report.warnings.length > 0 ? 'Maintainer 收件或确认未完成。' : `收件同步完成：拉取 ${report.pulled} 条。`, '本地收件已处理，可继续使用本地知识。'].filter(Boolean).join(' ');
     } catch (error) {
-      state.phase = 'failed'; state.message = controller.signal.aborted ? '已取消同步等待，已持久化的收件保留，可继续使用本地知识。' : (error instanceof JobError ? error.message : '同步失败，请检查 Router、Maintainer 地址、团队鉴权密钥、知识模型和本地存储后重试。') + ' 可继续使用本地知识。';
-    } finally {
-      delete state.controller;
-      const selectedConfig = this.forSession(header);
-      const missingAttachment = !this.isBase(this.key(header)) && selectedConfig !== undefined && this.attached.get(header.id) !== this.runtimeId(this.key(header), selectedConfig);
-      if (this.allowed(header) && (!hadUserAtStart || missingAttachment)) {
-        if (this.isBase(this.key(header))) for (const refresh of this.baselines) await refresh(header.id, state.phase !== 'failed');
-        else await this.attach(header, hadUserAtStart ? 'resume' : 'clear', false);
-      }
+      state.phase = 'failed'; state.message = signal.aborted ? '已取消同步等待，已持久化的收件保留，可继续使用本地知识。' : (error instanceof JobError ? error.message : '同步失败，请检查 Router、Maintainer 地址、团队鉴权密钥、知识模型和本地存储后重试。') + ' 可继续使用本地知识。';
+    }
+    delete state.controller;
+    // 自动同步开始前已建立会话基线。迟到的结果不能重新挂载已关闭或已换代的会话。
+    if (automatic || this.closed || this.syncs.get(header.id) !== state) return;
+    const selectedConfig = this.forSession(header);
+    const hasConversation = this.hasUser(header);
+    const missingAttachment = !this.isBase(this.key(header)) && selectedConfig !== undefined && this.attached.get(header.id) !== this.runtimeId(this.key(header), selectedConfig);
+    if (this.allowed(header) && (state.holdFirstTurn || !hasConversation || missingAttachment)) {
+      if (this.isBase(this.key(header))) for (const refresh of this.baselines) await refresh(header.id, state.phase !== 'failed', lifetime);
+      else await this.attach(header, hasConversation && !state.holdFirstTurn ? 'resume' : 'clear', false, lifetime);
     }
   }
   private ensure(key: string, workspace?: string, selected?: ResolvedConfig): Promise<Runtime> {
@@ -331,7 +332,7 @@ export class RuntimePool {
     const runtime: Runtime = { knowledge, formation, inbox, dream, catalog, uploads, components: new Set(), setComponent: async (component, enabled) => {
       if (runtime.components.has(component) === enabled) return;
       if (enabled) {
-        if (component === 'formation') { runtime.formation = new AcnFormation(knowledge, backend, render, {}, knowledge.jobs ?? undefined, undefined, replay); await runtime.formation.start(); }
+        if (component === 'formation') { runtime.formation = new AcnFormation(knowledge, backend, render, {}, knowledge.jobs ?? undefined, undefined, replay); await runtime.formation.start(true); }
         if (component === 'inbox') { runtime.inbox = new AcnInbox(knowledge, backend, render); await runtime.inbox.start(); }
         if (component === 'dream') { runtime.dream = new AcnDream(knowledge, backend, render, () => this.pending, { workspace: () => readYamlOr(knowledge.context().paths.dreamWorkspace, z.string(), () => process.cwd()), run: autonomousDreamRunner(this.ctx) }); await runtime.dream.start(); }
         runtime.components.add(component);
@@ -356,14 +357,14 @@ export class RuntimePool {
       for (const name of ['prompt', 'formation', 'inbox', 'dream'] as const) {
         if (this.enabled(name)) {
           runtime.components.add(name);
-          if (name === 'formation') await formation.start(); if (name === 'inbox') await inbox.start(); if (name === 'dream') await dream.start();
+          if (name === 'formation') await formation.start(true); if (name === 'inbox') await inbox.start(); if (name === 'dream') await dream.start();
         } else { if (name === 'formation') await formation.close(); if (name === 'inbox') await inbox.close(); if (name === 'dream') await dream.close(); }
       }
       await knowledge.jobs?.start(); uploads.start();
       return runtime;
     } catch (error) { await runtime.close(); throw error; }
   }
-  private async freezeInstructions(header: SessionHeader, knowledge: AcnKnowledge): Promise<void> {
+  private async freezeInstructions(header: SessionHeader, knowledge: AcnKnowledge, signal?: AbortSignal): Promise<void> {
     if (this.base.config.upstreams === undefined || this.instructions.has(header.id)) return;
     const file = join(knowledge.context().paths.session(header.id), 'upstream-instructions.yaml');
     let text = await readYamlOr(file, z.string(), () => null);
@@ -375,8 +376,10 @@ export class RuntimePool {
         try { text = await fs.readFile(join(resolve(expandHomePath(this.base.config.home)), 'upstreams', this.key(header), 'ACN.md'), 'utf8'); }
         catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error; }
       }
+      signal?.throwIfAborted();
       await writeYamlAtomic(file, text, z.string(), knowledge.logger);
     }
+    signal?.throwIfAborted();
     this.instructions.set(header.id, text);
   }
   private async bind(header: SessionHeader): Promise<void> {
@@ -411,28 +414,53 @@ export class RuntimePool {
     const config = this.config(selection.key);
     if (config !== undefined && identityOf(config) === selection.identity && runningConfiguration(header) === undefined) rememberConfiguration(header, config);
   }
+  private async rememberModel(id: SessionHeader['id'], knowledge: AcnKnowledge): Promise<void> {
+    const agent = this.ctx.agents.get(id);
+    if (!knowledge.config.llm.provider && agent !== undefined) {
+      let pending: { provider: string; model: string } | undefined;
+      let last: { provider: string; model: string } | undefined;
+      for (const event of agent.session.snapshotEvents()) {
+        if (event.type === 'model/selection') pending = { provider: event.data.provider, model: event.data.model };
+        if (event.type === 'request/header') {
+          last = { provider: event.data.header.config.provider, model: event.data.header.config.model };
+          if (pending?.provider === last.provider && pending.model === last.model) pending = undefined;
+        }
+      }
+      const route = pending ?? last ?? RouteSchema.safeParse({ provider: agent.options.provider, model: agent.options.model }).data;
+      if (route !== undefined) { const context = knowledge.context(); await withFileLock(`${context.paths.lastRoute}.lock`, () => writeYamlAtomic(context.paths.lastRoute, route, RouteSchema, context.logger)); }
+    }
+  }
   private async attach(header: SessionHeader, source: 'startup' | 'clear' | 'resume' | 'compact', synchronize = true, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     if (!this.allowed(header) || this.isBase(this.key(header)) || isEvidenceAgent(header)) return;
     const ready = this.ensure(this.key(header), header.cwd, this.forSession(header));
     const runtime = signal === undefined ? await ready : await abortable(ready, signal);
-    if (synchronize && this.base.config.upstreams !== undefined && (source === 'startup' || source === 'resume') && !isSubagent(header) && runtime.components.has('inbox') && runtime.knowledge.config.inbox.pullOnSessionStart) {
-      await this.sync(header);
-      if (!this.hasUser(header)) return;
-    }
-    await this.freezeInstructions(header, runtime.knowledge);
-    if (runtime.components.has('prompt')) await runtime.catalog.freeze(header.id, source, header.parentSession, this.syncs.get(header.id)?.phase !== 'failed', signal);
+    const pull = synchronize && this.base.config.upstreams !== undefined && (source === 'startup' || source === 'resume') && !isSubagent(header) && runtime.components.has('inbox') && runtime.knowledge.config.inbox.pullOnSessionStart && runtime.knowledge.mode === 'team';
+    if (runtime.knowledge.mode === 'solo' && source !== 'compact' && !isSubagent(header)) await this.rememberModel(header.id, runtime.knowledge).catch(() => this.ctx.logger.warn('Could not persist the background model route.'));
+    await this.freezeInstructions(header, runtime.knowledge, signal);
+    if (runtime.components.has('prompt')) await runtime.catalog.freeze(header.id, source, header.parentSession, !pull && source === 'clear' && this.syncs.get(header.id)?.phase !== 'failed', signal);
+    signal?.throwIfAborted();
     if (!isSubagent(header)) {
       if (runtime.components.has('formation')) { runtime.formation.attach(header.id); if (this.ctx.agents.get(header.id)?.status === 'running') runtime.formation.running(header.id); }
-      if (header.cwd !== undefined) await writeYamlAtomic(runtime.knowledge.context().paths.dreamWorkspace, header.cwd, z.string(), runtime.knowledge.logger);
+      if (header.cwd !== undefined) {
+        const path = runtime.knowledge.context().paths.dreamWorkspace;
+        await withFileLock(`${path}.lock`, async () => {
+          signal?.throwIfAborted();
+          await writeYamlAtomic(path, header.cwd, z.string(), runtime.knowledge.logger);
+        }, { signal });
+      }
+      signal?.throwIfAborted();
       if (runtime.components.has('dream')) runtime.dream.trigger();
     }
     this.attached.set(header.id, this.runtimeId(this.key(header), runtime.knowledge.config));
+    if (pull && !this.syncTasks.has(header.id)) {
+      void this.startSync(header, true).catch(() => this.ctx.logger.warn('Background session sync did not finish.'));
+    }
   }
   private async prepareSession(header: SessionHeader, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
-    const preparing = Promise.all([this.pending, this.syncTasks.get(header.id)]);
-    if (signal === undefined) await preparing; else await abortable(preparing, signal);
+    const preparing = this.syncs.get(header.id)?.holdFirstTurn ? this.syncTasks.get(header.id)?.task : undefined;
+    if (preparing) await (signal ? abortable(preparing, signal) : preparing);
     signal?.throwIfAborted();
     if (this.unbound(header)) {
       // 未启用的会话不向模型展示 ACN 工具；最终门禁仍独立拒绝直接调用。
@@ -447,13 +475,13 @@ export class RuntimePool {
     }
     if (!this.allowed(header)) throw new JobError('identity', '会话的知识归属不可用，请恢复原连接或新建会话。');
     const state = this.syncs.get(header.id);
-    if (state?.phase === 'syncing') throw new JobError('sync', '收件同步仍在进行，可取消等待后继续本地工作。');
+    if (state?.phase === 'syncing' && !this.syncTasks.get(header.id)?.automatic && state.holdFirstTurn) throw new JobError('sync', '收件同步仍在进行，可取消等待后继续本地工作。');
     if (!this.isBase(this.key(header))) {
       const ready = this.ensure(this.key(header), header.cwd, this.forSession(header));
       const runtime = signal === undefined ? await ready : await abortable(ready, signal);
       if (this.attached.get(header.id) !== this.runtimeId(this.key(header), runtime.knowledge.config)) await this.attach(header, 'resume', false, signal);
       // 领域组件可能在 Agent 存活期间重载；请求准入前从持久快照恢复缺失缓存。
-      if (runtime.components.has('prompt') && runtime.catalog.catalog(header.id) === '') await runtime.catalog.freeze(header.id, 'resume', header.parentSession, true, signal);
+      if (runtime.components.has('prompt') && runtime.catalog.catalog(header.id) === '') await runtime.catalog.freeze(header.id, 'resume', header.parentSession, false, signal);
     }
   }
   private async install(ctx: Context): Promise<void> {
@@ -511,7 +539,22 @@ export class RuntimePool {
       if (projection.route !== undefined) this.schedule(() => withFileLock(`${runtime.knowledge.context().paths.lastRoute}.lock`, () => writeYamlAtomic(runtime.knowledge.context().paths.lastRoute, projection.route, RouteSchema, runtime.knowledge.logger)));
     });
     ctx.on('agent/status', ({ agent, status }) => { if (!this.allowed(agent.session.header) || this.isBase(this.key(agent.session.header)) || isSubagent(agent.session.header)) return; const runtime = this.readyFor(agent.session.header); if (runtime === undefined) return; if (status === 'running') runtime.formation.running(agent.session.id); else runtime.formation.idle(agent.session.id); });
-    ctx.on('agent/disposed', ({ agent }) => { this.unboundTools.get(agent.session.id)?.release(); this.unboundTools.delete(agent.session.id); const key = this.attached.get(agent.session.id); if (key === undefined) return; const runtime = this.ready.get(key); if (runtime === undefined) return; runtime.formation.disposed(agent.session.id); this.schedule(() => runtime.catalog.forget(agent.session.id)); this.attached.delete(agent.session.id); this.instructions.delete(agent.session.id); forgetConfiguration(agent.session.header); });
+    ctx.on('agent/disposed', ({ agent }) => {
+      this.syncTasks.get(agent.session.id)?.controller.abort();
+      this.syncTasks.delete(agent.session.id);
+      this.syncs.delete(agent.session.id);
+      this.unboundTools.get(agent.session.id)?.release();
+      this.unboundTools.delete(agent.session.id);
+      const key = this.attached.get(agent.session.id);
+      const runtime = key === undefined ? undefined : this.ready.get(key);
+      if (runtime !== undefined) {
+        runtime.formation.disposed(agent.session.id);
+        this.schedule(() => runtime.catalog.forget(agent.session.id));
+      }
+      this.attached.delete(agent.session.id);
+      this.instructions.delete(agent.session.id);
+      forgetConfiguration(agent.session.header);
+    });
     // 配置重载时宿主可能保留 Agent；不能只依赖下一次 created 事件恢复冻结上下文。
     const existing = ctx.agents.list();
     for (const agent of existing) { await this.bind(agent.session.header); }
@@ -524,5 +567,5 @@ export class RuntimePool {
     for (const agent of existing) { await this.attach(agent.session.header, 'resume', false); this.resumed.add(agent.session.id); }
   }
   private schedule(action: () => Promise<unknown>): void { if (this.closed) return; this.pending = this.pending.then(action).then(() => {}).catch(() => { this.ctx.logger.warn('Could not persist a connection runtime event.'); }); }
-  async close(): Promise<void> { this.closed = true; for (const entry of this.unboundTools.values()) entry.release(); this.unboundTools.clear(); for (const state of this.syncs.values()) state.controller?.abort(); await this.pending; await Promise.allSettled([...this.syncTasks.values()]); const runtimes = await Promise.allSettled([...this.runtimes.values()]); for (const result of runtimes) if (result.status === 'fulfilled') await result.value.close(); }
+  async close(): Promise<void> { this.closed = true; for (const entry of this.unboundTools.values()) entry.release(); this.unboundTools.clear(); for (const sync of this.syncTasks.values()) sync.controller.abort(); await this.pending; await Promise.allSettled([...this.syncTasks.values()].map(({ task }) => task)); const runtimes = await Promise.allSettled([...this.runtimes.values()]); for (const result of runtimes) if (result.status === 'fulfilled') await result.value.close(); }
 }

@@ -60,11 +60,11 @@ describe('background model failure visibility and recovery', () => {
   });
   it.each(['tokens', 'tool'] as const)('distinguishes repeated structured %s output failures', async (mode) => {
     const response: StreamChunk[] = mode === 'tokens' ? textResponse('{').map((chunk) => chunk.type === 'finish' ? { type: 'finish', reason: { kind: 'max-tokens' } } : chunk) : toolResponse('unexpected', 'claim', { action: 'list' });
-    const { flow: f, adapter } = await fixture('finalize', [response, response]);
+    const { flow: f, adapter } = await fixture('finalize', mode === 'tokens' ? [response, response, response] : [response, response]);
     try {
       const worker = f.knowledge.jobs; if (!worker) throw new Error('Missing worker.');
       const job = await request(f, 'finalize'); const result = await waitJob(worker.queue, job.id, 'failed');
-      expect(result.lastError).toContain(mode === 'tokens' ? 'MAX_TOKENS' : '工具调用'); expect(adapter.requests).toHaveLength(3);
+      expect(result.lastError).toContain(mode === 'tokens' ? 'MAX_TOKENS' : '工具调用'); expect(adapter.requests).toHaveLength(mode === 'tokens' ? 4 : 3);
       expect(await new ClaimStore(f.knowledge.context()).list()).toEqual([f.claim]);
     } finally { await f.close(); }
   });

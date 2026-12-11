@@ -6,7 +6,7 @@ export type JobKind = z.infer<typeof JobKindSchema>;
 export const JobSchema = z.strictObject({
   schemaVersion: z.literal(1), id: z.string().regex(/^[a-zA-Z0-9_-]+$/), kind: JobKindSchema,
   sessionId: z.string().regex(/^[a-zA-Z0-9_-]+$/).optional(), payload: z.record(z.string(), z.json()),
-  state: z.enum(['queued', 'running', 'succeeded', 'failed']), attempts: z.number().int().nonnegative(),
+  state: z.enum(['queued', 'running', 'succeeded', 'failed', 'cancelled', 'skipping', 'skipped']), attempts: z.number().int().nonnegative(),
   createdAt: z.number().int().nonnegative(), updatedAt: z.number().int().nonnegative(),
   ordinal: z.number().int().nonnegative().optional(),
   nextRunAt: z.number().int().nonnegative().optional(), lastError: z.string().optional(), lastErrorKind: z.string().optional(), result: z.json().optional(),

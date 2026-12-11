@@ -3,13 +3,14 @@ import { z } from 'zod';
 import { nowSeconds } from '../protocol/time.js';
 import { SessionStateStore, VersionedDocumentSchema } from '../store/session-state.js';
 import type { AcnKnowledge } from './service.js';
-import { renderCatalog } from './catalog.js';
+import type { ScopesOverviewSnapshot } from '../protocol/router.js';
+import { catalogWithOverview, formatScopeOverview, renderCatalog } from './catalog.js';
 import { ClaimIndexSchema, changeNotice, claimIndex } from './changes.js';
 import { KnowledgeBusy } from './alignment.js';
 import { LockTimeoutError } from '../store/errors.js';
 
 const VersionSchema = z.object({ claimsDigest: z.string() });
-const CatalogSchema = z.object({ text: z.string(), knowledgeVersion: VersionSchema, createdAt: z.string(), baseline: ClaimIndexSchema });
+const CatalogSchema = z.object({ text: z.string(), scopeOverview: z.string().optional(), knowledgeVersion: VersionSchema, createdAt: z.string(), baseline: ClaimIndexSchema });
 export const KnowledgeSessionStateSchema = z.object({
   schemaVersion: z.literal(1), catalog: CatalogSchema.optional(),
   lastNotifiedVersion: VersionSchema.optional(), knownClaims: ClaimIndexSchema.optional(), seenSourceIds: z.array(z.string()).optional(),
@@ -19,10 +20,11 @@ export interface ChangeAdmission { text: string; version: { claimsDigest: string
 
 export class KnowledgeSessions {
   private readonly store: SessionStateStore;
+  private readonly overviewRequests = new Map<string, AbortController>();
   private readonly states = new Map<string, KnowledgeSessionState>();
   private readonly writes = new Map<string, Promise<void>>();
   constructor(readonly knowledge: AcnKnowledge) { this.store = new SessionStateStore(knowledge.context()); }
-  async freeze(id: string, source: 'startup' | 'clear' | 'resume' | 'compact', parentId?: string, fetchOverview = true, signal?: AbortSignal): Promise<void> {
+  async freeze(id: string, source: 'startup' | 'clear' | 'resume' | 'compact', parentId?: string, fetchOverview: boolean | 'background' = true, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     await this.flush(id);
     const stored = await this.store.read(id);
@@ -36,30 +38,55 @@ export class KnowledgeSessions {
         delete state.lastNotifiedVersion;
       }
     }
+    let refreshInBackground = false;
     if (state.catalog === undefined || source === 'clear' || (source === 'startup' && parentId === undefined)) {
       if (source === 'resume' || source === 'compact') this.knowledge.logger.warn('Missing session Claim catalog; creating a new baseline.');
       const snapshot = await this.knowledge.snapshot(signal);
       const baseline = claimIndex(snapshot.claims);
       state = { ...state, catalog: { text: renderCatalog(snapshot.claims, this.knowledge.config.catalog), knowledgeVersion: snapshot.version, createdAt: nowSeconds(), baseline }, lastNotifiedVersion: snapshot.version, knownClaims: baseline, seenSourceIds: source === 'clear' ? [] : state.seenSourceIds ?? [] };
       const team = this.knowledge.team;
-      if (fetchOverview && team !== null && state.catalog !== undefined) {
+      this.overviewRequests.get(id)?.abort();
+      refreshInBackground = fetchOverview === 'background';
+      if (fetchOverview === true && team !== null && state.catalog !== undefined) {
         try {
           const overview = await team.request('router', () => team.router.overview(signal));
-          const lines = overview.scopes.map((item) => `${JSON.stringify(item.scope)} | active=${item.active_claims} | stale=${item.stale_claims} | open_disputes=${item.open_disputes} | resolved_disputes=${item.resolved_disputes}`);
-          const overviewText = `\n\nTeam scope overview (discovery only):\n${lines.join('\n') || '(empty)'}`;
-          const total = this.knowledge.config.catalog.maxChars;
-          const overviewBudget = Math.min(Math.floor(total / 2), Array.from(overviewText).length);
-          state.catalog.text = renderCatalog(snapshot.claims, { ...this.knowledge.config.catalog, maxChars: Math.max(1, total - overviewBudget) });
-          const remaining = Math.max(0, total - Array.from(state.catalog.text).length);
-          state.catalog.text += Array.from(overviewText).slice(0, remaining).join('');
+          state.catalog.scopeOverview = formatScopeOverview(overview, this.knowledge.config.catalog.maxChars);
         } catch { signal?.throwIfAborted(); state.catalog.text = Array.from(`${state.catalog.text}\n\n团队概览不可用。可调用 consult_router，参数为 {"mode":"overview"}，重新获取概览。`).slice(0, this.knowledge.config.catalog.maxChars).join(''); }
       }
     }
     signal?.throwIfAborted();
     const saved = await this.store.update(id, (current) => VersionedDocumentSchema.parse({ ...current, ...state }), signal);
     this.states.set(id, KnowledgeSessionStateSchema.parse(saved));
+    const team = this.knowledge.team;
+    if (refreshInBackground && team) {
+      const controller = new AbortController();
+      this.overviewRequests.set(id, controller);
+      const requestSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+      void team.request('router', () => team.router.overview(requestSignal))
+        .then((overview) => this.addOverview(id, overview, requestSignal))
+        .catch(() => { if (!requestSignal.aborted) this.knowledge.logger.debug('Team overview unavailable; continuing with local Claims.'); })
+        .finally(() => { if (this.overviewRequests.get(id) === controller) this.overviewRequests.delete(id); });
+    }
+
   }
-  catalog(id: string): string { return this.states.get(id)?.catalog?.text ?? ''; }
+  async addOverview(id: string, overview: ScopesOverviewSnapshot, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    if (!this.states.get(id)?.catalog) return;
+    const scopeOverview = formatScopeOverview(overview, this.knowledge.config.catalog.maxChars);
+    const saved = await this.store.update(id, (current) => {
+      const catalog = current && KnowledgeSessionStateSchema.parse(current).catalog;
+      if (!current || !catalog) throw new Error('Missing session Claim catalog.');
+      return { ...current, catalog: { ...catalog, scopeOverview } };
+    }, signal);
+    signal.throwIfAborted();
+    this.states.set(id, KnowledgeSessionStateSchema.parse(saved));
+  }
+  catalog(id: string): string {
+    const catalog = this.states.get(id)?.catalog;
+    if (!catalog?.scopeOverview) return catalog?.text ?? '';
+    const count = Object.values(catalog.baseline).filter((claim) => claim.status !== 'deprecated').length;
+    return catalogWithOverview(catalog.text, count, catalog.scopeOverview, this.knowledge.config.catalog.maxChars);
+  }
   async prepare(id: string, signal?: AbortSignal): Promise<ChangeAdmission | null> {
     signal?.throwIfAborted();
     await this.flush(id);
@@ -93,6 +120,7 @@ export class KnowledgeSessions {
     else await Promise.all(this.writes.values());
   }
   // 调用方在 flush 后可同步释放缓存，使归属检查与改绑之间没有异步间隙。
-  clear(id: string): void { this.states.delete(id); this.writes.delete(id); }
+  stopOverviews(): void { for (const request of this.overviewRequests.values()) request.abort(); this.overviewRequests.clear(); }
+  clear(id: string): void { this.overviewRequests.get(id)?.abort(); this.overviewRequests.delete(id); this.states.delete(id); this.writes.delete(id); }
   async forget(id: string): Promise<void> { await this.flush(id); this.clear(id); }
 }

@@ -27,7 +27,7 @@ export class ScriptAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = [];
   constructor(private readonly script: Entry[]) { super(); }
   override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    return Promise.resolve({ provider, id: model, name: model });
+    return Promise.resolve({ provider, id: model, name: model, context: { contextWindow: 128_000 }, defaultMaxTokens: 32_768 });
   }
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     this.requests.push(options);
