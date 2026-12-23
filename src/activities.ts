@@ -1,5 +1,6 @@
 // 将任务与投递台账投影为公开活动；先筛选后分页，不读取私有 Memory 内容。
 import type { AcnKnowledge } from './knowledge/service.js';
+import { delivering } from './upload/deliver.js';
 import { JobQueue } from './worker/queue.js';
 import { DeliveryStatusStore, deliveryTarget } from './store/delivery-status.js';
 import { RejectedDisputeStore } from './store/rejected-disputes.js';
@@ -16,7 +17,9 @@ import { hasCode } from './store/errors.js';
 import { historicalKnowledge } from './store/history.js';
 
 const Incomplete = z.object({ groupId: z.string(), claimIds: z.array(ClaimIdSchema), reason: z.string() });
-const labels: Record<string, string> = { claimCount: '更新 Claim', disputeCount: '形成争议', traceCount: '形成来源', applied: '更新 Claim', handled: '处理收件', uploadedClaims: '已投递 Claim', reportedDisputes: '已上报争议', modelSteps: '探索请求', wrapUpSteps: '收尾请求' };
+const labels: Record<string, string> = { claimCount: '更新 Claim', disputeCount: '形成争议', traceCount: '形成来源', applied: '更新 Claim', handled: '处理收件', uploadedClaims: '已投递 Claim', reportedDisputes: '已上报争议', modelSteps: '探索请求', wrapUpSteps: '收尾请求',
+  beforeCount: '整理前', afterCount: '整理后', targetCount: '目标', loadedCount: '已读取', reviewedCount: '已审阅', mergedGroups: '合并组数', activeBytes: '有效知识字节', compactions: '上下文精简次数',
+  retiredCount: '已废弃', remainingCount: '待审阅', pendingClaims: '当时待投 Claim', pendingDisputes: '当时待上报争议' };
 const publicResult = (result: unknown): Record<string, unknown> => result !== null && typeof result === 'object' ? result as Record<string, unknown> : {};
 export function activityDetails(result: unknown) {
   const value = publicResult(result);
@@ -62,14 +65,21 @@ export async function allActivities(knowledge: AcnKnowledge, supports: (kind: Jo
       const progress = await knowledge.dreamStore().progress(job.id);
       details.incompleteCandidates = progress?.entries.filter((entry) => entry.status === 'skipped').map((entry) => ({ groupId: entry.candidate.group_id, claimIds: entry.candidate.claim_ids, reason: entry.reason ?? '' })) ?? [];
     }
-    return { id: job.id, kind: job.kind, state: inactive || job.payload['paused'] === true ? 'paused' : job.state, attempts: job.attempts, updatedAt: job.updatedAt,
+    const past = typeof job.payload['previousAttempts'] === 'number' ? job.payload['previousAttempts'] : 0;
+    const dismissed = presentation?.seen['dismissed-' + job.id] === job.updatedAt;
+    // 投递状态由当前队列和精确回执提供。过往告警不能作为再次上传的依据。
+    const warnings = details.warnings.some((text) => !/POST \/(?:claims\/upload|disputes\/report)|待上传版本|被团队服务以 409/.test(text));
+    const dismissible = job.kind === 'inbox' && job.state === 'failed' || job.state === 'succeeded' && warnings;
+    const attention = inactive || job.payload['paused'] === true || ((job.state === 'failed' || warnings) && !(dismissible && dismissed));
+    return { id: job.id, kind: job.kind, ...(past > 0 ? { totalAttempts: job.attempts + past } : {}),
+      ...(dismissible ? { dismissible: true, acknowledged: dismissed } : {}), state: inactive || job.payload['paused'] === true ? 'paused' : job.state, attempts: job.attempts, updatedAt: job.updatedAt,
       ...(typeof job.payload['untilSeq'] === 'number' && (job.kind === 'recap' || job.kind === 'finalize') ? { untilSeq: job.payload['untilSeq'] } : {}),
       unseen: !(job.kind === 'inbox' && job.state === 'succeeded' && emptyInbox(job.result)) && presentation !== null && job.updatedAt >= presentation.baselineAt && presentation.seen[job.id] !== job.updatedAt,
       ...(job.sessionId === undefined ? {} : { sessionId: job.sessionId }), ...details,
       ...(job.state === 'succeeded' && unchanged ? { summaryInfo: { code: 'no_changes' } } : {}),
       ...(reportPath === undefined ? {} : { reportPath }), ...(phase === undefined ? {} : { phase }),
-      requiresAttention: inactive || job.state === 'failed' || job.payload['paused'] === true || details.warnings.length > 0 || details.incompleteCandidates.length > 0,
-      ...(inactive ? { error: '对应后台组件未启用，请在插件管理中启用后等待任务继续。', errorInfo: { code: 'task.handler_inactive' } } : job.lastError === undefined ? {} : { error: job.lastError, errorInfo: messageInfo(job.lastError, job.lastErrorKind) }),
+      requiresAttention: attention,
+      ...(inactive ? { error: '对应后台组件未启用，请在插件管理中启用后等待任务继续。', errorInfo: { code: 'task.handler_inactive' } } : job.lastError === undefined ? {} : { error: job.lastErrorKind === 'storage' && job.state === 'failed' ? '历史任务未记录具体原因，请检查诊断日志后重试。' : job.lastError, errorInfo: messageInfo(job.lastError, job.lastErrorKind) }),
     };
   }));
   const pending = await new UploadStore(context).read();
@@ -90,6 +100,12 @@ export async function allActivities(knowledge: AcnKnowledge, supports: (kind: Jo
   for (const [kind, items] of [['claim', pending.claims], ['dispute', pending.disputes]] as const) for (const item of items) {
     if (status.issues[`${kind}-${item.id}`] !== undefined) continue;
     rows.push({ id: `delivery-${kind}-${item.id}`, kind: 'delivery', state: 'queued', entityId: item.id, attempts: 0, updatedAt: Date.parse('updated_at' in item ? item.updated_at ?? item.created_at : item.created_at), unseen: false, retryable: true, summary: '等待后台团队投递。' });
+  }
+  const inFlight = delivering(context.paths.root);
+  if (inFlight) for (const row of rows) {
+    if (row.kind !== 'delivery' || row.entityId !== inFlight) continue;
+    row.state = 'running'; row.retryable = false; row.requiresAttention = false;
+    row.summary = '正在向团队投递，等待服务确认。'; delete row.summaryInfo;
   }
   const target = knowledge.team === null ? '' : deliveryTarget(knowledge.config.team.maintainerEndpoint);
   for (const [key, receipt] of Object.entries(status.delivered)) {

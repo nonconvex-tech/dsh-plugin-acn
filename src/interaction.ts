@@ -17,7 +17,7 @@ export const SourceSessionSchema = z.object({ id: z.string(), available: z.boole
 export type SourceSession = z.infer<typeof SourceSessionSchema>;
 export const KnowledgeItemSchema = z.object({ kind: z.enum(['claim', 'dispute', 'trace']), id: z.string(), name: z.string(), status: z.string(), detail: z.string(), summary: z.string().optional(), updatedAt: z.string().optional(), delivery: z.enum(['pending', 'synced', 'local']).optional(), sources: z.array(SourceSessionSchema).optional() });
 export const ActivitySchema = z.object({
-  id: z.string(), kind: z.string(), state: z.string(), attempts: z.number(), updatedAt: z.number(), unseen: z.boolean().default(false), sessionId: z.string().optional(), source: SourceSessionSchema.optional(), summary: z.string(), error: z.string().optional(),
+  id: z.string(), kind: z.string(), state: z.string(), attempts: z.number(), totalAttempts: z.number().optional(), dismissible: z.boolean().optional(), updatedAt: z.number(), unseen: z.boolean().default(false), sessionId: z.string().optional(), source: SourceSessionSchema.optional(), summary: z.string(), error: z.string().optional(),
   summaryInfo: MessageInfoSchema.optional(), errorInfo: MessageInfoSchema.optional(), counts: z.record(z.string(), z.number()).optional(),
   warnings: z.array(z.string()).optional(), budgetLimited: z.boolean().optional(), requiresAttention: z.boolean().optional(),
   incompleteCandidates: z.array(z.object({ groupId: z.string(), claimIds: z.array(ClaimIdSchema), reason: z.string() })).optional(),
@@ -48,7 +48,7 @@ export const InteractionRequestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('cancel_recap'), key: z.string(), id: z.string(), version: z.number().int() }),
   z.object({ action: z.literal('skip_recap'), key: z.string(), id: z.string(), version: z.number().int() }),
   z.object({ action: z.literal('retry'), key: z.string(), id: z.string() }),
-  z.object({ action: z.literal('ack'), key: z.string(), id: z.string(), version: z.number().int().nonnegative() }),
+  z.object({ action: z.literal('ack'), dismiss: z.boolean().optional(), key: z.string(), id: z.string(), version: z.number().int().nonnegative() }),
   z.object({ action: z.literal('recap'), sessionId: z.string() }),
   z.object({ action: z.literal('check'), connection: TeamConnectionInputSchema }),
   z.object({ action: z.literal('probe'), provider: z.string(), model: z.string() }),

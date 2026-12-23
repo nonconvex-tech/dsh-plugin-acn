@@ -9,7 +9,7 @@ import { ClaimIdSchema, TraceIdSchema } from '../protocol/ids.js';
 import { TraceStore } from '../store/traces.js';
 import { UploadStore } from '../store/uploads.js';
 import { sameClaim } from '../knowledge/alignment.js';
-import { claimInput } from './candidates.js';
+import { claimInput, DREAM_THRESHOLD, DREAM_TARGET } from './candidates.js';
 import { CandidateSchema, DraftGroupSchema, HashSchema, KeepReasonSchema, KeySchema, ProgressSchema, ReviewSummarySchema, SemanticReviewSchema, requireDream } from './schema.js';
 import type { Progress, Candidate } from './schema.js';
 import { expandDraft, prepareGroup, reviewInput, sameIds, validateCandidates } from './plan.js';
@@ -43,9 +43,13 @@ export class DreamSession {
     const store = knowledge.dreamStore(); const origin = await store.origin(job.id);
     requireDream(origin?.workspace_root !== undefined, '缺少 Dream 工作区快照。');
     const progress = await store.progress(job.id) ?? ProgressSchema.parse({ schemaVersion: 1, discovery: { review: { quality: '尚未检查', evidence: '尚未探索', consolidation: '尚未检查' }, candidates: [], sync_candidates: [] }, entries: [], syncCompleted: [], finished: false, summary: null });
-    const input = claimInput(origin.claims.filter((claim) => claim.status !== 'deprecated'));
+    const state = await store.state();
+    const live = origin.claims.filter((claim) => claim.status !== 'deprecated');
+    const input = claimInput(live, undefined, state.rotation);
     // 旧额度批次只作历史信息；恢复和手动触发都不得重置同一任务的额度。
-    if (progress.autonomy === undefined) progress.autonomy = { steps: 0, epoch: 0, limit: knowledge.config.dream.maxModelSteps, read_ids: input.loaded.map((claim) => claim.id) };
+    if (progress.autonomy === undefined) progress.autonomy = { steps: 0, epoch: 0, limit: knowledge.config.dream.maxModelSteps,
+      closing_limit: knowledge.config.dream.maxWrapUpSteps, initial_count: live.length,
+      shrink: live.length > DREAM_THRESHOLD || Boolean(state.shrink_pending && live.length > DREAM_TARGET), read_ids: input.loaded.map((claim) => claim.id) };
     const claims = [...origin.claims];
     // 已完成组按版本时间恢复到最新自身写入，不把并发外部修改当作新的授权。
     for (const { checkpoint } of await store.records(job.id)) for (const group of checkpoint.groups.filter((item) => item.completed && !item.skipped)) for (const after of group.after) {
@@ -65,7 +69,7 @@ export class DreamSession {
   get wrappingUp(): boolean { return this.progress.autonomy?.wrap_up !== undefined; }
   budgetNotice(): string {
     const budget = this.progress.autonomy; if (budget === undefined) return '';
-    return `Dream 运行额度：\n${JSON.stringify({ budget, phase: this.wrappingUp ? 'wrap_up' : 'exploration', instruction: this.wrappingUp
+    return `Dream 运行额度：\n${JSON.stringify({ budget: { ...budget, read_ids: undefined }, phase: this.wrappingUp ? 'wrap_up' : 'exploration', instruction: this.wrappingUp
       ? '探索额度已用尽，现在进行本次 Dream 的有限收尾。禁止发现新候选、读取新证据或启动同步复核；只可完成已登记项的草稿、校验与提交，或保留原样。立即用 dream_finish 总结真实覆盖和未完成事项，剩余 pending 将记为未完成并丢弃未提交草稿。本次结束后不会再次续做；不为赶结束跳过校验。'
       : '按剩余额度安排探索；完成时调用 dream_finish，不把未执行事项写成已完成。' })}`;
   }
@@ -73,7 +77,7 @@ export class DreamSession {
     this.control.signal.throwIfAborted(); signal?.throwIfAborted(); await this.boundary(); requireDream(!this.finished, 'Dream 已结束。');
     const budget = this.progress.autonomy; requireDream(budget !== undefined, '缺少持久轮数预算。');
     if (this.exhausted) {
-      budget.wrap_up ??= { steps: 0, limit: this.knowledge.config.dream.maxWrapUpSteps };
+      budget.wrap_up ??= { steps: 0, limit: budget.closing_limit ?? this.knowledge.config.dream.maxWrapUpSteps };
       if (budget.wrap_up.steps >= budget.wrap_up.limit) { await this.finishBudget(signal); throw new JobError('dream_finished', 'Dream 已按额度收尾结束。'); }
       budget.wrap_up.steps += 1;
     } else budget.steps += 1;
@@ -110,14 +114,55 @@ export class DreamSession {
     requireDream(entry !== undefined && (groupId === undefined || entry.candidate.group_id === groupId), '请先处理 candidate_progress.current；不能跳过当前候选或重放已执行组。'); return entry;
   }
   private readable(): Claim[] { return this.claims.filter((claim) => this.progress.autonomy?.read_ids.includes(claim.id)); }
-  private candidateProgress() { return { current: this.progress.entries.find((entry) => entry.status === 'pending')?.candidate ?? null, entries: this.progress.entries.map(({ candidate, status, reason }) => ({ ...candidate, status, reason })) }; }
+  private candidateProgress() { return { current: this.progress.entries.find((entry) => entry.status === 'pending')?.candidate ?? null, entries: this.progress.entries.filter((entry) => entry.status === 'pending' || this.progress.entries.slice(-4).includes(entry)).map(({ candidate, status, reason }) => ({ ...candidate, status, reason })) }; }
   async input(): Promise<object> {
     const store = this.knowledge.dreamStore(); const origin = await store.origin(this.job.id);
-    return { workspace_root: this.workspace, dream_context: { agent_id: this.knowledge.agentId, snapshot_at: origin?.snapshot_at, eligibility: this.claims.map((claim) => ({ id: claim.id, owned: true, evidence_eligible: origin?.claims.some((original) => original.id === claim.id && original.confidence !== 'high') && claim.status !== 'deprecated' })) }, claims: this.readable(), coverage: origin?.coverage,
-      claim_catalog: this.claims.filter((claim) => !this.progress.autonomy?.read_ids.includes(claim.id)).map(({ id, name, scope, status }) => ({ id, name, scope, status })),
+    const needed = new Set(this.progress.entries.filter((entry) => entry.status === 'pending').flatMap((entry) => entry.candidate.claim_ids));
+    const reviewed = new Set(this.progress.entries.filter((entry) => entry.status !== 'pending').flatMap((entry) => entry.candidate.claim_ids));
+    const available = this.readable();
+    const resumed = Boolean(this.progress.autonomy?.steps);
+    const recent = new Set(this.progress.autonomy?.read_ids.slice(-24));
+    // 恢复时仍按开场上限装入可选正文。当前复核的原文和草稿不可截断。
+    const extras = claimInput(available.filter((item) => recent.has(item.id) && !needed.has(item.id) && !reviewed.has(item.id)));
+    const optional = new Set(extras.loaded.map((item) => item.id));
+    const retained = resumed ? available.filter((item) => needed.has(item.id) || optional.has(item.id)) : available;
+    const retainedIds = new Set(retained.map((item) => item.id));
+    const live = this.claims.filter((item) => item.status !== 'deprecated' || needed.has(item.id));
+    const evidenceEligible = new Set(origin?.claims.filter((claim) => claim.confidence !== 'high').map((claim) => claim.id));
+    const topics = new Map<string, string[]>();
+    for (const claim of live) {
+      const topic = claim.scope.trim().toLowerCase();
+      const ids = topics.get(topic) ?? [];
+      ids.push(claim.id); topics.set(topic, ids);
+    }
+    const names = new Map(live.map((claim) => [claim.id as string, claim.name.normalize('NFKC').toLowerCase()]));
+    for (const ids of topics.values()) ids.sort((a, b) => (names.get(a) ?? '').localeCompare(names.get(b) ?? ''));
+    const batches = [...topics.values()].flatMap((ids) => Array.from({ length: Math.ceil(ids.length / 12) }, (_, i) => ids.slice(i * 12, i * 12 + 12)));
+    return { workspace_root: this.workspace, dream_context: { agent_id: this.knowledge.agentId, snapshot_at: origin?.snapshot_at, eligibility: live.map((claim) => ({ id: claim.id, owned: true, evidence_eligible: evidenceEligible.has(claim.id) && claim.status !== 'deprecated' })) }, claims: retained, coverage: origin?.coverage,
+      curation: { ...this.metrics(), batches, resumed, instruction: '按范围和主题分批检查，缺少完整正文时先 read_claim。已完成组可通过 dream_read_history 分页核对。' },
+      claim_catalog: live.filter((claim) => !retainedIds.has(claim.id)).map(({ id, name, scope, status }) => ({ id, name: name.slice(0, 64), scope: scope.slice(0, 64), status })),
       policy_context: { available: false, complete: false }, pending_consolidation_sync: (await new UploadStore(this.knowledge.context()).read()).consolidations ?? [],
       capabilities: { evidence_calibration: this.knowledge.config.dream.evidenceCalibration, shell: false, evidence_limits: { calls_per_group: this.knowledge.config.dream.evidenceMaxCalls, bytes_per_group: this.knowledge.config.dream.evidenceMaxBytes } },
-      budget: this.progress.autonomy, authoritative_state: { candidate_progress: this.candidateProgress(), drafts: this.progress.entries.filter((entry) => entry.status === 'pending'), executions: (await store.records(this.job.id)).map(({ checkpoint }) => ({ operation: checkpoint.operation, groups: checkpoint.groups })), evidence: await this.evidenceState() } };
+      budget: this.progress.autonomy, authoritative_state: { candidate_progress: this.candidateProgress(), drafts: this.progress.entries.filter((entry) => entry.status === 'pending'), executions: this.progress.entries.filter((entry) => entry.status !== 'pending').map(({ candidate, status }) => ({ id: candidate.group_id, ids: candidate.claim_ids, status })), evidence: await this.evidenceState() } };
+  }
+  metrics() {
+    const budget = this.progress.autonomy;
+    const live = this.claims.filter((claim) => claim.status !== 'deprecated');
+    const reviewed = this.progress.entries.filter((entry) => entry.status === 'kept' || entry.status === 'executed');
+    const reviewedIds = new Set(reviewed.flatMap((entry) => entry.candidate.claim_ids));
+    return { beforeCount: budget?.initial_count ?? live.length, afterCount: live.length,
+      retiredCount: Math.max(0, (budget?.initial_count ?? live.length) - live.length),
+      remainingCount: live.filter((item) => !reviewedIds.has(item.id)).length,
+      targetCount: budget?.shrink ? DREAM_TARGET : null, loadedCount: budget?.read_ids.length ?? 0,
+      reviewedCount: reviewedIds.size,
+      mergedGroups: reviewed.filter((entry) => entry.status === 'executed' && entry.candidate.kind === 'consolidation').length,
+      activeBytes: Buffer.byteLength(JSON.stringify(live)), compactions: budget?.epoch ?? 0 };
+  }
+  async compact(): Promise<void> {
+    await this.pending;
+    this.control.signal.throwIfAborted();
+    if (this.progress.autonomy) this.progress.autonomy.epoch += 1;
+    await this.save();
   }
   private async evidenceState(): Promise<object> { return Object.fromEntries(await Promise.all(this.progress.entries.filter((entry) => entry.status === 'pending').map(async (entry) => [entry.candidate.group_id, await new EvidenceStore(this.knowledge.context(), this.job.id, entry.candidate.group_id).read()] as const))); }
   private register(candidates: readonly Candidate[]): void {
@@ -156,7 +201,9 @@ export class DreamSession {
     else if (name === 'read_claim') {
       const { id } = DreamTools[name].parse(args); const claim = this.claims.find((claim) => claim.id === id); requireDream(claim !== undefined, '只可读取本轮冻结的自有 Claim。');
       const current = (await this.knowledge.snapshot()).claims.find((value) => value.id === id); requireDream(current !== undefined && sameClaim(current, claim), 'Claim 已被外部修改，本轮请保留该项。');
-      if (!this.progress.autonomy?.read_ids.includes(id)) this.progress.autonomy?.read_ids.push(id); await this.save(); return claim;
+      const budget = this.progress.autonomy;
+      if (budget) budget.read_ids = [...budget.read_ids.filter((prior) => prior !== id), id];
+      await this.save(); return claim;
     } else if (name === 'read_trace') {
       const input = DreamTools[name].parse(args);
       if (input.claim_id !== undefined) requireDream(this.readable().some((claim) => claim.id === input.claim_id), '请先 read_claim 读取本轮自有 Claim，再查询其 Trace。');

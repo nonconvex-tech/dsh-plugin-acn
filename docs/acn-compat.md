@@ -17,7 +17,7 @@ Router 返回候选与 Dispute，不访问私有 Memory；Maintainer 属性更�
 | Trace task | 当前区间的公开用户任务正文完整保留；读取工具继续分页 |
 | 单人 Dispute | 本地保存，始终无团队请求或上传队列；团队模式重新提出冲突时，仅按待投递及成功上报台账去重 |
 | auth 故障 | 保留 durable 上传项，等待恢复 |
-| Dream | 宿主自主工具循环与逐 Claim 语义复核；默认 24 次探索加 3 次收尾；支持按 Claim 查找和读取自身 Trace |
+| Dream | 宿主自主工具循环与逐 Claim 语义复核；默认 100 次探索加 8 次收尾；支持按 Claim 查找和读取自身 Trace |
 | 证据 | 默认关闭；带版本的实际文件读取才是独立证据；high 禁止事实纠正或提升 |
 
 Dream、形成、Inbox effect review、会话状态和权限清单属于插件运行时格式。旧 Rust pending checkpoint / safety reviews 没有插件授权清单，不能直接接管；读回通过不表示日志可互换。插件事务保存创建时的团队共享授权；缺少该字段的旧 prepared 日志仅恢复本地效果并告警，不推定允许上传。

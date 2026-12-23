@@ -2,6 +2,7 @@
 import fs from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { beginRecovery, checkedEmpty, endRecovery, recoveryRequired } from '../store/recovery.js';
 import { z } from 'zod';
 import type { StoreContext } from '../store/context.js';
 import { readYaml, readYamlOr, writeYamlAtomic } from '../store/yaml.js';
@@ -47,34 +48,43 @@ function integrity(condition: boolean): asserts condition { if (!condition) thro
 
 export class InboxEffectStore {
   constructor(readonly context: StoreContext) {}
-  private async journals() {
+  private diagnostic(id: string, stage: string) {
+    this.context.logger.warn('Inbox recovery stopped stage=' + stage + ' record=' + (/^inbox_[0-9a-f]{8}$/.test(id) ? id : 'invalid_name'));
+  }
+  private async journals(signal?: AbortSignal) {
     let names: string[];
     try { names = (await fs.readdir(join(this.context.paths.inbox, 'effects'))).filter((name) => name.endsWith('.yaml') && !name.includes('.tmp.')); }
     catch (error) { if (hasCode(error, 'ENOENT')) return new Map<string, z.infer<typeof JournalSchema>>(); throw error; }
-    const entries = await Promise.all(names.sort().map(async (name) => {
-      const journal = await readYaml(join(this.context.paths.inbox, 'effects', name), JournalSchema);
-      integrity(name === `${journal.type === 'effect' ? journal.canonicalId : journal.id}.yaml`);
-      return [name.slice(0, -5), journal] as const;
-    }));
-    const result = new Map(entries);
+    const entries = new Map<string, z.infer<typeof JournalSchema>>();
+    for (const name of names.sort()) {
+      signal?.throwIfAborted();
+      try {
+        const journal = await readYaml(join(this.context.paths.inbox, 'effects', name), JournalSchema);
+        integrity(name === `${journal.type === 'effect' ? journal.canonicalId : journal.id}.yaml`);
+        entries.set(name.slice(0, -5), journal);
+      } catch (error) { this.diagnostic(name.slice(0, -5), 'journal'); throw error; }
+    }
+    const result = entries;
     for (const [id, journal] of result) {
-      if (journal.type === 'ref') {
-        const canonical = result.get(journal.canonicalId);
-        integrity(canonical?.type === 'effect' && canonical.canonicalId !== id);
-        const member = canonical.members.find((member) => member.id === id);
-        integrity(member !== undefined && member.hash === journal.messageHash && canonical.batchHash === journal.batchHash);
-      } else {
-        integrity(journal.members[0]?.id === journal.canonicalId && new Set(journal.members.map((member) => member.id)).size === journal.members.length && batchHash(journal.members) === journal.batchHash);
-        integrity(journal.members.every((member) => member.id === member.message.id && member.hash === inboxMessageHash(member.message)));
-        integrity([...journal.preparedClaims, ...journal.appliedClaims].every((claim) => claim.holder === this.context.agentId));
-        integrity((journal.syncClaims ?? []).every((claim) => claim.holder === this.context.agentId && claim.status === 'deprecated' && journal.retiredPolicies.some((id) => claim.source_claim_ids.includes(id))));
-        integrity(journal.trace === null || journal.trace.agent === this.context.agentId);
-        integrity(journal.disputes.every((dispute) => dispute.reporter_agent_id === this.context.agentId));
-        for (const member of journal.members.slice(1)) {
-          const ref = result.get(member.id);
-          integrity(ref === undefined || ref.type === 'ref' && ref.canonicalId === id && ref.batchHash === journal.batchHash && ref.messageHash === member.hash);
+      try {
+        if (journal.type === 'ref') {
+          const canonical = result.get(journal.canonicalId);
+          integrity(canonical?.type === 'effect' && canonical.canonicalId !== id);
+          const member = canonical.members.find((member) => member.id === id);
+          integrity(member !== undefined && member.hash === journal.messageHash && canonical.batchHash === journal.batchHash);
+        } else {
+          integrity(journal.members[0]?.id === journal.canonicalId && new Set(journal.members.map((member) => member.id)).size === journal.members.length && batchHash(journal.members) === journal.batchHash);
+          integrity(journal.members.every((member) => member.id === member.message.id && member.hash === inboxMessageHash(member.message)));
+          integrity([...journal.preparedClaims, ...journal.appliedClaims].every((claim) => claim.holder === this.context.agentId));
+          integrity((journal.syncClaims ?? []).every((claim) => claim.holder === this.context.agentId && claim.status === 'deprecated' && journal.retiredPolicies.some((id) => claim.source_claim_ids.includes(id))));
+          integrity(journal.trace === null || journal.trace.agent === this.context.agentId);
+          integrity(journal.disputes.every((dispute) => dispute.reporter_agent_id === this.context.agentId));
+          for (const member of journal.members.slice(1)) {
+            const ref = result.get(member.id);
+            integrity(ref === undefined || ref.type === 'ref' && ref.canonicalId === id && ref.batchHash === journal.batchHash && ref.messageHash === member.hash);
+          }
         }
-      }
+      } catch (error) { this.diagnostic(id, 'references'); throw error; }
     }
     return result;
   }
@@ -87,22 +97,37 @@ export class InboxEffectStore {
       else integrity(canonicalJson(existing) === canonicalJson(ref));
     }
   }
-  async recover(): Promise<void> {
-    const journals = await this.journals();
-    if (journals.size === 0) return;
-    await withFileLock(this.context.paths.knowledgeLock, () => this.recoverLocked(), { timeoutMs: this.context.lockTimeoutMs });
+  async recover(signal?: AbortSignal, audit = true): Promise<void> {
+    if (!audit && !await recoveryRequired(this.context, 'inbox')) return;
+    signal?.throwIfAborted();
+    try {
+      if (!(await fs.readdir(join(this.context.paths.inbox, 'effects'))).some((name) => name.endsWith('.yaml'))) { checkedEmpty(this.context, 'inbox'); return; }
+    } catch (error) { if (!hasCode(error, 'ENOENT')) throw error; checkedEmpty(this.context, 'inbox'); return; }
+    await withFileLock(this.context.paths.knowledgeLock, () => this.recoverLocked(true, signal), { timeoutMs: this.context.lockTimeoutMs, signal });
   }
-  async recoverLocked(): Promise<void> {
+  async recoverLocked(audit = false, signal?: AbortSignal): Promise<void> {
+    if (!audit && !await recoveryRequired(this.context, 'inbox')) return;
     await new DreamStore(this.context).recoverLocked();
-    const journals = await this.journals();
+    const journals = await this.journals(signal);
+    const inbox = new InboxStore(this.context);
+    const index = await inbox.snapshotIndex();
     const effects = [...journals.values()].filter((journal) => journal.type === 'effect').sort((a, b) => (a.members[0] === undefined ? '' : inboxEventAt(a.members[0].message)).localeCompare(b.members[0] === undefined ? '' : inboxEventAt(b.members[0].message)));
     // 当前消息和冻结成员也必须一致；不能先落 Claim 再在 done 阶段才发现冲突。
-    for (const effect of effects) for (const member of effect.members) await new InboxStore(this.context).validateSnapshotLocked(member.message);
+    for (const effect of effects) for (const member of effect.members) {
+      signal?.throwIfAborted();
+      try {
+        await inbox.validateSnapshotLocked(member.message, index);
+      } catch (error) { this.diagnostic(member.id, 'snapshot'); throw error; }
+    }
     for (const effect of effects) {
       await this.references(effect);
       if (effect.status === 'prepared') await this.applyLocked(effect);
-      else for (const member of effect.members) await new InboxStore(this.context).completeSnapshotLocked(member.message);
+      else {
+        for (const member of effect.members) await inbox.completeSnapshotLocked(member.message, index);
+        if (effect.analysisClaims !== null) { effect.analysisClaims = null; await this.write(effect); }
+      }
     }
+    await endRecovery(this.context, 'inbox');
   }
   async commit(messages: readonly InboxMessage[], analysisClaims: Claim[], prepared: PreparedFormation, control: JobControl): Promise<{ applied: number; warnings: string[]; entityIds?: string[] }> {
     return withFileLock(this.context.paths.knowledgeLock, async () => {
@@ -113,7 +138,15 @@ export class InboxEffectStore {
       await this.recoverLocked();
       const first = messages[0]; integrity(first !== undefined);
       for (const message of messages) await new InboxStore(this.context).validateSnapshotLocked(message);
-      const existing = await this.journals();
+      const existing = new Map<string, z.infer<typeof JournalSchema>>();
+      for (const message of messages) {
+        const journal = await readYamlOr(this.context.paths.inboxEffect(message.id), JournalSchema, () => null);
+        if (!journal) continue;
+        existing.set(message.id, journal);
+        if (journal.type === 'ref' && !existing.has(journal.canonicalId)) {
+          existing.set(journal.canonicalId, await readYaml(this.context.paths.inboxEffect(journal.canonicalId), InboxEffectSchema));
+        }
+      }
       if (messages.some((message) => existing.has(message.id))) {
         integrity(messages.every((message) => {
           const journal = existing.get(message.id);
@@ -140,7 +173,9 @@ export class InboxEffectStore {
       if (disputes.some((dispute) => existingDisputes.some((existing) => existing.id === dispute.id))) throw new StoreError('conflict', 'Inbox Dispute ID collision; retry the task.');
       const effect = InboxEffectSchema.parse({ schemaVersion: 1, type: 'effect', canonicalId: first.id, batchHash: batchHash(members), members, status: 'prepared', teamAuthorized: this.context.mode === 'team', syncClaims: prepared.syncClaims ?? [], analysisClaims, preparedClaims: prepared.claims, appliedClaims: [], disputes, trace, warnings: prepared.warnings, retiredPolicies: messages.filter((message) => message.message_type === 'policy_update' && message.policy.status === 'deprecated').map((message) => message.policy.id) });
       control.signal.throwIfAborted(); control.prepared();
+      await beginRecovery(this.context, 'inbox');
       await this.write(effect); await this.references(effect); await this.applyLocked(effect);
+      await endRecovery(this.context, 'inbox');
       return { applied: effect.appliedClaims.length, warnings: effect.warnings, entityIds: [...effect.appliedClaims.map((claim) => claim.id), ...effect.disputes.map((dispute) => dispute.id), ...effect.trace === null ? [] : [effect.trace.id]] };
     }, { timeoutMs: this.context.lockTimeoutMs, signal: control.signal });
   }
@@ -169,7 +204,7 @@ export class InboxEffectStore {
       const staged = [...new Map([...effect.appliedClaims, ...effect.syncClaims ?? []].map((claim) => [claim.id, claim])).values()];
       await uploads.enqueue(staged.filter((claim) => actual.some((value) => sameClaim(value, claim))), effect.disputes, true);
     }
-    effect.status = 'applied'; await this.write(effect);
+    effect.status = 'applied'; effect.analysisClaims = null; await this.write(effect);
     for (const member of effect.members) await new InboxStore(this.context).completeSnapshotLocked(member.message);
   }
 }

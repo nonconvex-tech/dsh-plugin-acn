@@ -38,7 +38,23 @@ export function dreamToolGuard(name: string, args: unknown): string | undefined 
   // 参数拒绝必须指出字段，否则模型只能反复猜测；反馈不包含字段正文。
   return `Dream 参数不合法，请按工具 schema 修复：${parsed.error.issues.slice(0, 8).map((issue) => `${issue.path.join('.') || '$'}: ${issue.code}${issue.code === 'unrecognized_keys' ? `；删除多余字段 ${JSON.stringify(issue.keys.slice(0, 8)).slice(0, 400)}` : issue.code === 'invalid_type' ? `；期望 ${issue.expected}` : ''}`).join('; ')}`;
 }
+// 只在工具回合已闭合、下一次请求尚未准入时重建子会话。执行权和剩余额度始终归同一 DreamSession。
+class RefreshDreamContext extends Error {}
 export function autonomousDreamRunner(ctx: Context): AutonomousDreamRunner {
+  const turn = dreamTurn(ctx);
+  return async (options) => {
+    for (;;) {
+      const before = options.session.progress.autonomy?.steps ?? 0;
+      try { await turn(options); return; }
+      catch (error) {
+        options.signal.throwIfAborted();
+        if (!(error instanceof RefreshDreamContext) && !(error instanceof JobError && error.kind === 'context_limit' && before + 1 < (options.session.progress.autonomy?.steps ?? 0) && !options.session.progress.autonomy?.epoch)) throw error;
+        await options.session.compact();
+      }
+    }
+  };
+}
+function dreamTurn(ctx: Context): AutonomousDreamRunner {
   return async ({ session, route, config, system, signal }) => {
     const requestDeadline = new AbortController(); const bounded = AbortSignal.any([signal, requestDeadline.signal]); let stepError: Error | undefined; let completed = false;
     let clearRequestTimeout = () => {}; let toolJsonRetries = 0; let toolJsonFeedback = '';
@@ -49,7 +65,7 @@ export function autonomousDreamRunner(ctx: Context): AutonomousDreamRunner {
       throw transportError(budgetSignal.aborted ? { code: 'TIMEOUT' } : error);
     });
     const initialInput = JSON.stringify(await session.input());
-    let toolDeclarations = '[]';
+    let toolDeclarations = '[]'; let requests = 0;
     const handle = await ctx.agents.create({ sessionId: SessionId(`acn-dream-${randomUUID()}`), meta: { cwd: session.workspace, origin: 'subagent', delegationDepth: 1, agentPreset: 'acn-dream' }, agentOptions: { ...route }, signal: bounded, setup: (child, agent) => {
       if (binding !== undefined) appendPluginRecord(agent.session, 'plugin:acn/team-selection', binding);
       child.tools.restrict({ allow: [] }); child.tools.presentAs('native');
@@ -84,6 +100,13 @@ export function autonomousDreamRunner(ctx: Context): AutonomousDreamRunner {
         bounded.throwIfAborted(); return next();
       });
       child.on('agent/request', async (payload, next) => {
+        const history = payload.agent.session.deriveMessages();
+        const bytes = Buffer.byteLength(JSON.stringify(history)) + Buffer.byteLength(toolDeclarations + system + session.budgetNotice());
+        if (requests > 0 && bytes > (model.context?.contextWindow ?? 128_000) * (session.progress.entries.some((entry) => entry.status === 'pending') ? 2.65 : 1.65) && bytes > Buffer.byteLength(initialInput) + Buffer.byteLength(system + toolDeclarations) + 8192) {
+          stepError = new RefreshDreamContext();
+          throw stepError;
+        }
+        requests += 1;
         // 每次实际请求（包括宿主同一步内重试）均预占额度。
         try { await session.admitStep(AbortSignal.any([bounded, payload.signal])); }
         catch (error) { stepError = error instanceof Error ? error : new JobError('dream_step', 'Dream 模型请求准入失败。'); throw stepError; }
@@ -92,7 +115,6 @@ export function autonomousDreamRunner(ctx: Context): AutonomousDreamRunner {
         const expire = () => { requestDeadline.abort(timeout.reason); };
         timeout.addEventListener('abort', expire, { once: true });
         clearRequestTimeout = () => { timeout.removeEventListener('abort', expire); };
-        const history = payload.agent.session.deriveMessages();
         const includesUser = history.some((message) => message.role === 'user');
         const includesSystem = history.some((message) => message.role === 'system');
         try {
@@ -140,6 +162,7 @@ export function autonomousDreamRunner(ctx: Context): AutonomousDreamRunner {
     const waitForTurn = async () => {
       await abortable(handle.agent.whenIdle(), bounded); bounded.throwIfAborted();
       // 宿主直接取消子会话不会中止父 signal；idle 本身不代表可以继续收尾或发布最终记录。
+      if (stepError instanceof RefreshDreamContext) throw stepError;
       if (!session.finished && !completed) throw stepError ?? new JobError('dream_incomplete', 'Dream 子会话未正常结束；已有进度和额度保留，可通过 /acn-status retry 重试。');
     };
     try {

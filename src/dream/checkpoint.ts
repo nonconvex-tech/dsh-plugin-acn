@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { StoreContext } from '../store/context.js';
 import { readYaml, readYamlOr, writeYamlAtomic } from '../store/yaml.js';
 import { writeTextAtomic, removeFile } from '../store/atomic.js';
+import { beginRecovery, checkedEmpty, endRecovery, recoveryRequired } from '../store/recovery.js';
 import { withFileLock } from '../store/lock.js';
 import { hasCode, StoreError } from '../store/errors.js';
 import { ClaimStore } from '../store/claims.js';
@@ -18,7 +19,7 @@ import type { JobControl } from '../worker/worker.js';
 import { CheckpointSchema, DreamStateSchema, OriginSchema, ProgressSchema, KeySchema, requireDream } from './schema.js';
 import type { Checkpoint, Group, OriginSchema as OriginType, Progress, SemanticReview, SelfReview, Validation } from './schema.js';
 import { contentHash, prepareGroup, reaches, reviewInput, valueHash } from './plan.js';
-import { versions } from './candidates.js';
+import { DREAM_TARGET, versions } from './candidates.js';
 import { validateSemanticReview, validateSelfReview } from './review.js';
 import { executionAudit, jobReport } from './audit.js';
 import { EvidenceStore } from './evidence-store.js';
@@ -34,7 +35,8 @@ export class DreamStore {
   async saveOrigin(jobId: string, origin: Origin): Promise<void> { if (await this.origin(jobId) === null) await writeYamlAtomic(join(this.context.paths.dreamJob(jobId), 'origin.yaml'), origin, OriginSchema, this.context.logger); }
   async saveProgress(jobId: string, progress: Progress): Promise<void> {
     await writeYamlAtomic(join(this.context.paths.dreamJob(jobId), 'progress.yaml'), progress, ProgressSchema, this.context.logger);
-    await this.report(jobId, progress);
+    // 每轮只落进度。完成组、暂停和收尾时生成完整报告，避免每次请求重读所有回执。
+    if (!progress.autonomy || progress.finished || progress.autonomy.steps === 0) await this.report(jobId, progress);
   }
   async report(jobId: string, progress: Progress): Promise<void> { await jobReport(this.context, jobId, progress, (await this.origin(jobId))?.coverage, (await this.records(jobId)).map((entry) => entry.checkpoint)); }
   async records(jobId: string): Promise<{ path: string; checkpoint: Checkpoint }[]> {
@@ -70,11 +72,16 @@ export class DreamStore {
     }
     return [...paths];
   }
-  async recover(): Promise<void> {
-    if ((await this.unfinished()).length === 0) return;
-    await withFileLock(this.context.paths.knowledgeLock, () => this.recoverLocked(), { timeoutMs: this.context.lockTimeoutMs });
+  async recover(signal?: AbortSignal, audit = true): Promise<void> {
+    if (!audit && !await recoveryRequired(this.context, 'dream') && !await this.pending()) return;
+    if ((await this.unfinished()).length === 0) { checkedEmpty(this.context, 'dream'); return; }
+    await withFileLock(this.context.paths.knowledgeLock, () => this.recoverLocked(true), { timeoutMs: this.context.lockTimeoutMs, signal });
   }
-  async recoverLocked(): Promise<void> { for (const path of await this.unfinished()) await this.applyLocked(path); }
+  async recoverLocked(audit = false): Promise<void> {
+    if (!audit && !await recoveryRequired(this.context, 'dream') && !await this.pending()) return;
+    for (const path of await this.unfinished()) await this.applyLocked(path);
+    await endRecovery(this.context, 'dream');
+  }
   async commitGroup(jobId: string, groupId: string, group: Group, validation: Validation, semantic: SemanticReview, selfReview: SelfReview | null, control: JobControl): Promise<Checkpoint> {
     const evidence = new EvidenceStore(this.context, jobId, groupId);
     const receipts = z.record(z.string(), z.json()).parse((await evidence.read())?.receipts ?? {});
@@ -93,8 +100,11 @@ export class DreamStore {
       const snapshot_at = nowSeconds();
       const checkpoint = CheckpointSchema.parse({ team_authorized: this.context.mode === 'team', snapshot_at, input_versions: {}, coverage: origin.coverage, plan: { review: { quality: '逐组复核', evidence: '独立文件版本、逐 Claim 依据与引用校验；不保证语义正确', consolidation: '逐输入核对信息去向' }, groups: [group] }, receipts: validation.input.evidence, exploration_receipts: Object.keys(receipts).length, groups: [prepared], safety_reviews: [], self_reviews: selfReview === null ? [] : [{ validation, review: selfReview }], trace_id: deriveTraceId(snapshot_at, 'dream_claim_review', prepared.before.map((claim) => claim.id), prepared.after.map((claim) => claim.id)), applied: false, success_at: null, self_versions: {}, operation: { job_id: jobId, group_id: groupId, validation_id: validation.validation_id, review: semantic, hard_validation_passed: true } });
       control.signal.throwIfAborted(); control.prepared();
+      await beginRecovery(this.context, 'dream');
       await writeYamlAtomic(path, checkpoint, CheckpointSchema, this.context.logger);
-      return this.applyLocked(path);
+      const applied = await this.applyLocked(path);
+      await endRecovery(this.context, 'dream');
+      return applied;
     }, { timeoutMs: this.context.lockTimeoutMs, signal: control.signal });
   }
   async finish(jobId: string, progress: Progress, control: JobControl): Promise<Checkpoint> {
@@ -105,7 +115,12 @@ export class DreamStore {
       const origin = await this.origin(jobId); requireDream(origin !== null, '缺少 Dream 原始快照。');
       const records = (await this.records(jobId)).map((record) => record.checkpoint); requireDream(records.every((record) => record.applied), '整理组仍待恢复。');
       const checkpoint = CheckpointSchema.parse({ team_authorized: this.context.mode === 'team', snapshot_at: origin.snapshot_at, input_versions: versions(origin.claims), coverage: origin.coverage, plan: { review: progress.discovery.review, groups: records.flatMap((record) => record.plan.groups) }, receipts: Object.fromEntries(records.flatMap((record) => Object.entries(record.receipts))), exploration_receipts: records.reduce((count, record) => count + (record.exploration_receipts ?? 0), 0), groups: records.flatMap((record) => record.groups), safety_reviews: [], self_reviews: records.flatMap((record) => record.self_reviews), trace_id: deriveTraceId(nowSeconds(), 'dream_claim_review', [], []), applied: false, success_at: null, self_versions: Object.fromEntries(records.flatMap((record) => Object.entries(record.self_versions))), operation: null });
-      control.signal.throwIfAborted(); control.prepared(); await writeYamlAtomic(path, checkpoint, CheckpointSchema, this.context.logger); return this.applyLocked(path);
+      control.signal.throwIfAborted(); control.prepared();
+      await beginRecovery(this.context, 'dream');
+      await writeYamlAtomic(path, checkpoint, CheckpointSchema, this.context.logger);
+      const applied = await this.applyLocked(path);
+      await endRecovery(this.context, 'dream');
+      return applied;
     }, { timeoutMs: this.context.lockTimeoutMs, signal: control.signal });
   }
   private async applyLocked(path: string): Promise<Checkpoint> {
@@ -148,9 +163,18 @@ export class DreamStore {
     }
     await executionAudit(this.context, jobId, checkpoint);
     const previous = await this.state();
-    const state = checkpoint.operation !== null && checkpoint.operation !== undefined || previous.last_success_at !== undefined && previous.last_success_at !== null && checkpoint.success_at !== null && checkpoint.success_at !== undefined && Date.parse(previous.last_success_at) > Date.parse(checkpoint.success_at)
+    const state: z.infer<typeof DreamStateSchema> = checkpoint.operation !== null && checkpoint.operation !== undefined || previous.last_success_at !== undefined && previous.last_success_at !== null && checkpoint.success_at !== null && checkpoint.success_at !== undefined && Date.parse(previous.last_success_at) > Date.parse(checkpoint.success_at)
       ? { ...previous, known_versions: { ...previous.known_versions, ...checkpoint.self_versions } }
-      : { last_success_at: checkpoint.success_at, last_input_snapshot_at: checkpoint.snapshot_at, known_versions: { ...checkpoint.input_versions, ...checkpoint.self_versions } };
+      : { last_success_at: checkpoint.success_at ?? null, last_input_snapshot_at: checkpoint.snapshot_at, known_versions: { ...checkpoint.input_versions, ...checkpoint.self_versions } };
+    if (checkpoint.operation == null && state.last_input_snapshot_at === checkpoint.snapshot_at) {
+      const budget = (await this.progress(jobId))?.autonomy;
+      if (budget) {
+        const read = new Set(budget.read_ids);
+        state.rotation = [...(previous.rotation ?? []).filter((id) => !read.has(id) && Object.hasOwn(state.known_versions, id)), ...read];
+        const live = (await new ClaimStore(this.context).list()).filter((claim) => claim.holder === this.context.agentId && claim.status !== 'deprecated');
+        state.shrink_pending = Boolean(budget.shrink && live.length > DREAM_TARGET && (budget.steps >= budget.limit || live.some((claim) => !read.has(claim.id)) || checkpoint.groups.some((group) => group.skipped)));
+      }
+    }
     await writeYamlAtomic(this.context.paths.dreamState, state, DreamStateSchema, this.context.logger);
     await removeFile(this.context.paths.dreamPending, this.context.logger); return checkpoint;
   }

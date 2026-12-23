@@ -145,7 +145,13 @@ export async function executeInteraction(ctx: Context, input: InteractionRequest
       try { const job = await new JobQueue(knowledge.context()).read(request.id);
         const rejected = job === null ? (await allActivities(knowledge, (kind) => pool.supportsJob(request.key, kind))).find((item) => item.id === request.id && item.state === 'rejected') : undefined;
         if (rejected !== undefined && rejected.updatedAt === request.version) { await new PresentationStore(knowledge.context()).acknowledge(rejected.id, request.version); return { ok: true, message: '已标记知悉；该争议仍未成功投递。' }; }
-        if (job === null || job.updatedAt !== request.version || !['succeeded', 'failed'].includes(job.state)) return { ok: false, message: '任务状态已变化，请重新读取。' }; await new PresentationStore(knowledge.context()).acknowledge(job.id, job.updatedAt); return { ok: true, message: '' }; }
+        if (job === null || job.updatedAt !== request.version || !['succeeded', 'failed'].includes(job.state)) return { ok: false, message: '任务状态已变化，请重新读取。' };
+        const store = new PresentationStore(knowledge.context());
+        if (request.dismiss) {
+          if (!(job.kind === 'inbox' && job.state === 'failed' || job.state === 'succeeded')) return { ok: false, message: '任务状态已变化，请重新读取。' };
+          await store.acknowledge('dismissed-' + job.id, job.updatedAt);
+        }
+        await store.acknowledge(job.id, job.updatedAt); return { ok: true, message: '' }; }
       finally { if (knowledge !== pool.base) await knowledge.team?.close(); }
     }
     if (request.action === 'retry_delivery' || request.action === 'dream_again') {

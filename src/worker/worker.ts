@@ -1,7 +1,8 @@
 // 单持有者消费持久队列；卸载取消模型调用，prepared 提交收敛后才释放租约。
 import type { StoreContext } from '../store/context.js';
 import { acquireFileLease } from '../store/lock.js';
-import { LockTimeoutError } from '../store/errors.js';
+import { traceCall } from '../store/diagnostics.js';
+import { storageFailure, LockTimeoutError } from '../store/errors.js';
 import { JobQueue, runnableJob } from './queue.js';
 import { JobError, Preempted, DreamStopped, DreamYield, jobPriority } from './types.js';
 import { DreamStore } from '../dream/checkpoint.js';
@@ -70,7 +71,7 @@ export class DurableWorker {
     while (!this.closed) {
       this.lease.check();
       // 本地提交恢复先于领取任务，恢复故障不消耗其他知识任务的 attempt。
-      await new DreamStore(this.context).recover();
+      await new DreamStore(this.context).recover(undefined, false);
       const job = await this.queue.claim(new Set(this.handlers.keys()));
       if (job === null) return;
       const handler = this.handlers.get(job.kind);
@@ -100,7 +101,7 @@ export class DurableWorker {
       }, this.options.pollMs ?? 1000);
       monitor.unref();
       try {
-        const result = await handler(job, { signal: active.abort.signal, prepared: () => { active.prepared = true; }, committed: () => { active.prepared = false; } });
+        const result = await traceCall(this.context.logger, job.kind, () => handler(job, { signal: active.abort.signal, prepared: () => { active.prepared = true; }, committed: () => { active.prepared = false; } }), active.abort.signal);
         // 处理器已结束，停止抢占轮询，避免与同一任务的状态提交反复争用文件。
         clearInterval(monitor);
         this.lease.check();
@@ -113,10 +114,11 @@ export class DurableWorker {
         else if (this.closed || reason instanceof JobError && ['suspended', 'formation_blocked'].includes(reason.kind)) await this.queue.settle(job, 'queued');
         else if (reason instanceof Preempted) await this.queue.settle(job, 'succeeded', { result: { skipped: 'superseded' } });
         else {
-          const retryable = reason instanceof JobError && reason.retryable && job.attempts < 5;
+          const failure = reason instanceof JobError ? reason : storageFailure(reason);
+          const retryable = (reason instanceof JobError ? reason.retryable : ['storage_lock', 'storage_busy'].includes(failure.kind)) && job.attempts < 5;
           await this.queue.settle(job, retryable ? 'queued' : 'failed', {
-            lastErrorKind: reason instanceof JobError ? reason.kind : 'storage',
-            lastError: reason instanceof JobError ? reason.message + (reason.retryable && !retryable ? ' 已达到自动重试上限，请修正原因后手动重试任务。' : '') : '后台任务失败；请检查本地存储和模型路由后重试。',
+            lastErrorKind: failure.kind,
+            lastError: reason instanceof JobError ? reason.message + (reason.retryable && !retryable ? ' 已达到自动重试上限，请修正原因后手动重试任务。' : '') : failure.message,
             ...(retryable ? { nextRunAt: Date.now() + Math.max((this.options.retryBaseMs ?? 500) * 2 ** (job.attempts - 1), reason instanceof JobError ? reason.retryAfterMs ?? 0 : 0) } : {}),
           });
         }

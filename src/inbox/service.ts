@@ -4,6 +4,7 @@ import type { StructuredBackend } from '../llm/structured.js';
 import { resolveRoute, structuredCall } from '../llm/structured.js';
 import { InboxStore } from '../store/inbox.js';
 import { InboxEffectStore } from './effects.js';
+import { analyzeInbox } from './pages.js';
 import { InternalizeOutputSchema, inboxContext, prepareInbox } from './prepare.js';
 import { deprecatePolicyClaims } from './cascade.js';
 import { syncInbox } from './sync.js';
@@ -11,6 +12,7 @@ import type { JobControl } from '../worker/worker.js';
 import type { Job } from '../worker/types.js';
 import { JobError } from '../worker/types.js';
 import { ensureKnowledgeReady } from '../knowledge/alignment.js';
+import { traceCall } from '../store/diagnostics.js';
 import { UploadDelivery } from '../upload/deliver.js';
 import type { InboxMessage } from '../protocol/inbox.js';
 
@@ -40,7 +42,7 @@ export class AcnInbox {
     });
   }
   async start(): Promise<void> {
-    await new InboxEffectStore(this.knowledge.context()).recover();
+    await new InboxEffectStore(this.knowledge.context()).recover(undefined, false);
     // 重启也补处理已持久化但尚未领取的消息，不依赖某个会话再次启动。
     if (await new InboxStore(this.knowledge.context()).hasUnfinished()) await this.enqueue();
   }
@@ -52,18 +54,27 @@ export class AcnInbox {
       // 已废弃条目只补传；不伪造一次新的本地修订或任务产出。
       return { claims: syncClaims.filter((target) => analysisClaims.some((before) => before.id === target.id && before.status !== 'deprecated')), syncClaims, disputes: [], usedClaimIds: [], warnings: [] };
     }
-    const context = inboxContext(this.knowledge.context().agentId, messages, analysisClaims);
+    const agent = this.knowledge.context().agentId;
     const route = await resolveRoute(this.knowledge.config.llm, this.knowledge.context());
-    return structuredCall({ backend: this.backend, context: this.knowledge.context(), config: this.knowledge.config.llm, route, jobId: job.id,
-      system: this.render(first.message_type === 'policy_update' ? 'inbox_policy_update_internalize.j2' : 'inbox_claim_attribute_update_internalize.j2', {}), input: JSON.stringify(context.input), schema: InternalizeOutputSchema,
-      parse: (value) => prepareInbox(value, this.knowledge.context().agentId, messages, analysisClaims), signal: control.signal });
+    const system = this.render(first.message_type === 'policy_update' ? 'inbox_policy_update_internalize.j2' : 'inbox_claim_attribute_update_internalize.j2', {});
+    return analyzeInbox(agent, messages, analysisClaims, (batch, local, partial) => {
+      const context = inboxContext(agent, batch, local);
+      return structuredCall({ backend: this.backend, context: this.knowledge.context(), config: this.knowledge.config.llm, route, jobId: job.id,
+        system: partial ? system + '\n本次只展示部分收件或知识，限于当前内容判断。不要推断其他知识不存在。' : system,
+        input: JSON.stringify(context.input), schema: InternalizeOutputSchema, splitOnOutputLimit: true,
+        parse: (value) => {
+          const draft = InternalizeOutputSchema.parse(value);
+          prepareInbox(draft, agent, batch, local);
+          return draft;
+        }, signal: control.signal });
+    }, control.signal);
   }
   private async run(job: Job, control: JobControl): Promise<Job['result']> {
     const context = this.knowledge.context();
     await ensureKnowledgeReady(context.paths.root);
-    await new InboxEffectStore(context).recover();
+    await new InboxEffectStore(context).recover(undefined, false);
     control.signal.throwIfAborted();
-    const sync = job.payload['synchronize'] === false ? { pulled: 0, accepted: 0, acknowledged: 0, warnings: [] } : await syncInbox(context, this.knowledge.team, control.signal);
+    const sync = job.payload['synchronize'] === false ? { pulled: 0, accepted: 0, acknowledged: 0, warnings: [] } : await traceCall(context.logger, 'inbox_network', () => syncInbox(context, this.knowledge.team, control.signal), control.signal);
     await ensureKnowledgeReady(context.paths.root);
     const store = new InboxStore(context, this.knowledge.config.inbox.processingStaleAfterSecs);
     // 该入口只由单持有者 worker 调用；模型前崩溃遗留的租约可立即安全回收。
@@ -99,7 +110,7 @@ export class AcnInbox {
     control.signal.throwIfAborted();
     const delivery = await new UploadDelivery(context, this.knowledge.team).deliver(control.signal);
     if ((await store.listPending()).length > 0) await this.enqueue();
-    return { ...sync, applied, handled, entityIds: [...entityIds], uploadedClaims: delivery.deliveredClaims, reportedDisputes: delivery.deliveredDisputes, warnings: [...sync.warnings, ...delivery.warnings] };
+    return { ...sync, applied, handled, entityIds: [...entityIds], pendingClaims: delivery.pendingClaims, pendingDisputes: delivery.pendingDisputes, uploadedClaims: delivery.deliveredClaims, reportedDisputes: delivery.deliveredDisputes, warnings: [...sync.warnings, ...delivery.warnings] };
   }
   async close(): Promise<void> {
     this.stopping.abort(new JobError('suspended', 'Inbox 已暂停，未完成消息保留。')); this.unregister();

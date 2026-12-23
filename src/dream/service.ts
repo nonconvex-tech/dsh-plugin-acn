@@ -108,7 +108,7 @@ export class AcnDream {
     if (origin === null) {
       const claims = (await this.knowledge.dreamSnapshot(control.signal)).filter((claim) => claim.holder === this.knowledge.agentId);
       if (!dreamEligible(this.knowledge.config.dream, await store.state(), claims, this.knowledge.context().agentId, job.payload['manual'] === true)) return { skipped: 'not_eligible' };
-      const input = claimInput(claims.filter((claim) => claim.status !== 'deprecated')); origin = { snapshot_at: nowSeconds(), claims, coverage: input.coverage, workspace_root: await this.workspace(typeof job.payload['workspace_root'] === 'string' ? job.payload['workspace_root'] : undefined) };
+      const input = claimInput(claims.filter((claim) => claim.status !== 'deprecated'), undefined, this.options.run ? (await store.state()).rotation : undefined); origin = { snapshot_at: nowSeconds(), claims, coverage: input.coverage, workspace_root: await this.workspace(typeof job.payload['workspace_root'] === 'string' ? job.payload['workspace_root'] : undefined) };
       await store.saveOrigin(job.id, origin);
     }
     // 宿主使用自主工具会话；旧固定阶段入口保留用于旧协议适配器与恢复测试。
@@ -116,11 +116,11 @@ export class AcnDream {
       const session = await DreamSession.create(this.knowledge, job, control, () => this.boundary(job, control));
       if (!session.finished) {
         await this.beforeCall?.();
-        await this.options.run({ session, route: await resolveRoute(this.knowledge.config.llm, this.knowledge.context()), config: this.knowledge.config.llm, system: this.render('claim_dream.j2', {}), signal: control.signal });
+        try { await this.options.run({ session, route: await resolveRoute(this.knowledge.config.llm, this.knowledge.context()), config: this.knowledge.config.llm, system: this.render('claim_dream.j2', {}), signal: control.signal }); } finally { if (!session.finished) await store.report(job.id, session.progress); }
         requireDream(session.finished, '自主 Dream 尚未完成。');
       }
       await new UploadDelivery(this.knowledge.context(), this.knowledge.team).deliver(control.signal);
-      return { updatedClaimIds: [...new Set((await store.records(job.id)).flatMap(({ checkpoint }) => Object.keys(checkpoint.self_versions)))], modelSteps: session.progress.autonomy?.steps ?? 0, wrapUpSteps: session.progress.autonomy?.wrap_up?.steps ?? 0, budgetLimited: session.exhausted, incompleteCandidates: session.progress.entries.filter((entry) => entry.status === 'skipped').map((entry) => ({ groupId: entry.candidate.group_id, claimIds: entry.candidate.claim_ids, reason: entry.reason ?? '' })), report: 'Dream report.md 已保存。' };
+      return { updatedClaimIds: [...new Set((await store.records(job.id)).flatMap(({ checkpoint }) => Object.keys(checkpoint.self_versions)))], ...session.metrics(), modelSteps: session.progress.autonomy?.steps ?? 0, wrapUpSteps: session.progress.autonomy?.wrap_up?.steps ?? 0, budgetLimited: session.exhausted, incompleteCandidates: session.progress.entries.filter((entry) => entry.status === 'skipped').map((entry) => ({ groupId: entry.candidate.group_id, claimIds: entry.candidate.claim_ids, reason: entry.reason ?? '' })), report: 'Dream report.md 已保存。' };
     }
     const loaded = claimInput(origin.claims.filter((claim) => claim.status !== 'deprecated')).loaded;
     const evidenceEnabled = this.knowledge.config.dream.evidenceCalibration && this.options.explore !== undefined && origin.workspace_root !== undefined;

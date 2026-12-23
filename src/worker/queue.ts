@@ -5,7 +5,8 @@ import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import type { StoreContext } from '../store/context.js';
-import { hasCode, StoreError } from '../store/errors.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { hasCode, StoreError, LockTimeoutError } from '../store/errors.js';
 import { readYamlOr, writeYamlAtomic } from '../store/yaml.js';
 import { withFileLock } from '../store/lock.js';
 import { JobError, JobSchema, jobPriority } from './types.js';
@@ -90,7 +91,7 @@ export class JobQueue {
     for (const job of all) if (job.state === 'skipping') {
       if ((job.nextRunAt ?? 0) > now) continue;
       try {
-        await withFileLock(this.context.paths.knowledgeLock, () => this.finishSkip(job), { timeoutMs: this.context.lockTimeoutMs });
+        await withFileLock(this.context.paths.knowledgeLock, () => this.finishSkip(job), { timeoutMs: 0 });
         job.state = 'skipped';
       } catch {
         // 保留跳过意图；一个会话的存储故障不应占住整个队列。
@@ -119,7 +120,10 @@ export class JobQueue {
   }); }
   async controlFormation(id: string, action: 'cancel_recap' | 'skip_recap', version: number): Promise<void> {
     const store = new FormationStore(this.context);
-    await this.locked(() => withFileLock(this.context.paths.knowledgeLock, async () => {
+    // 队列与知识锁顺序固定。竞争时快速释放队列，在锁外等下一次机会。
+    const deadline = Date.now() + Math.min(this.context.lockTimeoutMs ?? 400, 400);
+    for (;;) try {
+      await withFileLock(this.context.paths.jobQueueLock, () => withFileLock(this.context.paths.knowledgeLock, async () => {
       const job = await this.read(id);
       if (!job?.sessionId || (job.kind !== 'recap' && job.kind !== 'finalize') || job.updatedAt !== version) throw new JobError('validation', '任务已变化，请刷新后重试。');
       const until = job.payload['untilSeq'];
@@ -143,7 +147,13 @@ export class JobQueue {
         await this.write(intent);
         await this.finishSkip(intent);
       }
-    }, { timeoutMs: this.context.lockTimeoutMs }));
+      }, { timeoutMs: 0 }), { timeoutMs: Math.max(0, deadline - Date.now()) });
+      return;
+    } catch (error) {
+      if (!(error instanceof LockTimeoutError)) throw error;
+      if (Date.now() >= deadline) throw new JobError('knowledge_busy', '知识库正忙，任务状态可能已变化，请刷新后重试。');
+      await delay(25);
+    }
   }
   private async finishSkip(job: Job): Promise<void> {
     const until = job.payload['untilSeq'];
@@ -168,6 +178,7 @@ export class JobQueue {
     const job = await this.read(id);
     if (job === null || job.state !== 'failed' && job.state !== 'cancelled') throw new JobError('validation', '只能重试已失败的任务；请从 /acn-status 复制任务 ID。');
     const next: Job = { ...job, state: 'queued', attempts: 0, updatedAt: Date.now() };
+    next.payload = { ...job.payload, previousAttempts: (typeof job.payload['previousAttempts'] === 'number' ? job.payload['previousAttempts'] : 0) + job.attempts };
     delete next.lastError; delete next.lastErrorKind; delete next.nextRunAt;
     if (job.kind === 'recap' || job.kind === 'finalize') next.payload = { ...next.payload, explicitRetry: true };
     await this.write(next); return next;

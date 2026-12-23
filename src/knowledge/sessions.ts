@@ -1,4 +1,5 @@
 // 会话目录冻结落盘；仅在消息实际准入后推进变化游标，避免取消导致漏报。
+import { abortable } from '../llm/structured.js';
 import { z } from 'zod';
 import { nowSeconds } from '../protocol/time.js';
 import { SessionStateStore, VersionedDocumentSchema } from '../store/session-state.js';
@@ -56,6 +57,7 @@ export class KnowledgeSessions {
     }
     signal?.throwIfAborted();
     const saved = await this.store.update(id, (current) => VersionedDocumentSchema.parse({ ...current, ...state }), signal);
+    signal?.throwIfAborted();
     this.states.set(id, KnowledgeSessionStateSchema.parse(saved));
     const team = this.knowledge.team;
     if (refreshInBackground && team) {
@@ -88,6 +90,17 @@ export class KnowledgeSessions {
     return catalogWithOverview(catalog.text, count, catalog.scopeOverview, this.knowledge.config.catalog.maxChars);
   }
   async prepare(id: string, signal?: AbortSignal): Promise<ChangeAdmission | null> {
+    const budget = AbortSignal.timeout(400);
+    const stop = signal ? AbortSignal.any([signal, budget]) : budget;
+    try { return await abortable(this.changes(id, stop), stop); }
+    catch (error) {
+      signal?.throwIfAborted();
+      if (!budget.aborted) throw error;
+      this.knowledge.logger.debug('Knowledge change notification deferred.');
+      return null;
+    }
+  }
+  private async changes(id: string, signal: AbortSignal): Promise<ChangeAdmission | null> {
     signal?.throwIfAborted();
     await this.flush(id);
     const state = this.states.get(id);

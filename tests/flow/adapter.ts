@@ -25,9 +25,9 @@ export function toolResponse(id: string, name: string, args: object): StreamChun
 type Entry = StreamChunk[] | ((request: GenerateOptions) => StreamChunk[] | Promise<StreamChunk[]>);
 export class ScriptAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = [];
-  constructor(private readonly script: Entry[]) { super(); }
+  constructor(private readonly script: Entry[], private readonly window = 128_000) { super(); }
   override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    return Promise.resolve({ provider, id: model, name: model, context: { contextWindow: 128_000 }, defaultMaxTokens: 32_768 });
+    return Promise.resolve({ provider, id: model, name: model, context: { contextWindow: this.window }, defaultMaxTokens: 32_768 });
   }
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     this.requests.push(options);

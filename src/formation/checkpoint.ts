@@ -1,4 +1,5 @@
 // prepared 保存固定实体与分析快照；恢复只补本地效果和队列，不再次调用模型。
+import { beginRecovery, checkedEmpty, endRecovery, recoveryRequired } from '../store/recovery.js';
 import { z } from 'zod';
 import type { StoreContext } from '../store/context.js';
 import { readYamlOr, writeYamlAtomic } from '../store/yaml.js';
@@ -40,24 +41,30 @@ export class FormationStore {
     return checkpoint;
   }
   private write(checkpoint: FormationCheckpoint): Promise<void> { return writeYamlAtomic(this.context.paths.finalizeCheckpoint(checkpoint.sessionId), checkpoint, CheckpointSchema, this.context.logger); }
-  async recover(): Promise<void> {
+  async recover(signal?: AbortSignal, audit = true): Promise<void> {
+    if (!audit && !await recoveryRequired(this.context, 'formation')) return;
+    signal?.throwIfAborted();
     const ids = await this.transcript.sessions();
     // 无 checkpoint 时不争用全局知识锁。
     const pending = (await Promise.all(ids.map((id) => this.read(id)))).filter((value) => value !== null);
-    if (pending.length === 0) return;
-    await withFileLock(this.context.paths.knowledgeLock, () => this.recoverLocked(), { timeoutMs: this.context.lockTimeoutMs });
+    if (pending.length === 0) { checkedEmpty(this.context, 'formation'); return; }
+    await withFileLock(this.context.paths.knowledgeLock, () => this.recoverLocked(true, signal), { timeoutMs: this.context.lockTimeoutMs, signal });
   }
-  async recoverLocked(): Promise<void> {
+  async recoverLocked(audit = false, signal?: AbortSignal): Promise<void> {
+    if (!audit && !await recoveryRequired(this.context, 'formation')) return;
     await new DreamStore(this.context).recoverLocked();
     for (const id of await this.transcript.sessions()) {
+      signal?.throwIfAborted();
       const checkpoint = await this.read(id);
       if (checkpoint === null) continue;
       if (checkpoint.status === 'prepared') await this.applyLocked(checkpoint);
       else {
+        if (checkpoint.analysisClaims !== null) { checkpoint.analysisClaims = null; await this.write(checkpoint); }
         const state = await this.transcript.state(id);
         if (processedThrough(state) < checkpoint.untilSeq || checkpoint.kind === 'finalize' && state.finalizedThroughSeq < checkpoint.untilSeq) await this.transcript.advance(id, checkpoint.kind, checkpoint.untilSeq);
       }
     }
+    await endRecovery(this.context, 'formation');
   }
   async commit(input: { sessionId: string; jobId: string; kind: 'recap' | 'finalize'; fromSeq: number; untilSeq: number; analysisClaims: Claim[]; prepared: PreparedFormation; task: string }, control: JobControl): Promise<{ applied: boolean; warnings: string[]; claimCount: number; disputeCount: number; traceCount: number; entityIds?: string[] }> {
     return withFileLock(this.context.paths.knowledgeLock, async () => {
@@ -93,8 +100,10 @@ export class FormationStore {
       const checkpoint = CheckpointSchema.parse({ schemaVersion: 1, sessionId: input.sessionId, jobId: input.jobId, kind: input.kind, fromSeq: input.fromSeq, untilSeq: input.untilSeq, status: 'prepared', teamAuthorized: this.context.mode === 'team', analysisClaims: input.analysisClaims, preparedClaims: claims, appliedClaims: [], disputes: uniqueDisputes, trace, warnings });
       // JS 同步边界先声明 prepared 所有权，取消与持久化开始只能一方获胜。
       control.signal.throwIfAborted(); control.prepared();
+      await beginRecovery(this.context, 'formation');
       await this.write(checkpoint);
       await this.applyLocked(checkpoint);
+      await endRecovery(this.context, 'formation');
       return { applied: true, warnings: checkpoint.warnings, claimCount: checkpoint.appliedClaims.length, disputeCount: checkpoint.disputes.length, traceCount: checkpoint.trace === null ? 0 : 1, entityIds: [...checkpoint.appliedClaims.map((claim) => claim.id), ...checkpoint.disputes.map((dispute) => dispute.id), ...checkpoint.trace === null ? [] : [checkpoint.trace.id]] };
     }, { timeoutMs: this.context.lockTimeoutMs, signal: control.signal });
   }
@@ -126,7 +135,7 @@ export class FormationStore {
       const actual = await new ClaimStore(this.context).list();
       await new UploadStore(this.context).enqueue(checkpoint.appliedClaims.filter((claim) => actual.some((value) => sameClaim(value, claim))), checkpoint.disputes, true);
     }
-    checkpoint.status = 'applied'; await this.write(checkpoint);
+    checkpoint.status = 'applied'; checkpoint.analysisClaims = null; await this.write(checkpoint);
     await this.transcript.advance(checkpoint.sessionId, checkpoint.kind, checkpoint.untilSeq);
     for (const warning of checkpoint.warnings) this.context.logger.warn(warning);
   }

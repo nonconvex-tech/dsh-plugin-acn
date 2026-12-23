@@ -121,7 +121,15 @@ const recovery: Record<string, string> = {
   model_malformed: 'The model response format is invalid. Progress is retained. Retry or choose another knowledge model.',
   structured_invalid: 'The model repeatedly returned invalid structured output. Retry or choose another knowledge model.',
   knowledge_busy: 'The knowledge store is busy. Wait for the current commit to finish, then retry.',
-  storage: 'Local storage could not be read or committed. Check directory permissions and available disk space, then retry.',
+  storage: 'This older task failed without a precise cause. Review the diagnostics before retrying.',
+  storage_lock: 'The knowledge lock was busy or lost. Retry shortly.',
+  storage_busy: 'A local file is in use. Retry shortly.',
+  storage_space: 'Local storage or quota is exhausted. Free space and retry.',
+  storage_permission: 'Access denied. Check file access, read-only settings and open handles.',
+  storage_data: 'Invalid or conflicting local data. Preserve the files and check diagnostics.',
+  storage_io: 'Check that the knowledge directory and files are available.',
+  task_unknown: 'The cause is undetermined. Check diagnostics and retry.',
+  inbox_conflict: 'Conflicting changes across batches. All Inbox items were retained.',
 };
 export function displayMessage(message: string, copy: (zh: string, en: string) => string, info?: MessageInfo): string {
   if (message === '' || copy('中文', 'English') === '中文') return message;

@@ -10,6 +10,7 @@ import { writeYamlAtomic } from '../store/yaml.js';
 import { withFileLock } from '../store/lock.js';
 import { FormationStore } from './checkpoint.js';
 import { TranscriptStore, RouteSchema, processedThrough } from './transcript.js';
+import { rankedClaims, reuseDuplicates } from './relevance.js';
 import { bisect, segments } from './segments.js';
 import type { Fragment } from './segments.js';
 import type { PreparedFormation } from './prepare.js';
@@ -47,7 +48,7 @@ export class AcnFormation {
     this.unregister = [this.worker.register('recap', (job, control) => this.run(job, control)), this.worker.register('finalize', (job, control) => this.run(job, control))];
   }
   async start(backgroundScan = false): Promise<void> {
-    await new FormationStore(this.knowledge.context()).recover();
+    await new FormationStore(this.knowledge.context()).recover(undefined, false);
     await this.worker.start();
     this.started = true;
     const scan = () => {
@@ -232,7 +233,7 @@ export class AcnFormation {
     const until = job.payload['untilSeq'];
     if (id === undefined || typeof until !== 'number' || !Number.isSafeInteger(until)) throw new JobError('validation', '形成任务缺少合法会话或区间。');
     await this.flush(id);
-    await new FormationStore(this.knowledge.context()).recover();
+    await new FormationStore(this.knowledge.context()).recover(undefined, false);
     const state = await this.transcript.state(id);
     const fromSeq = processedThrough(state);
     const untilSeq = Math.min(until, state.lastSeenSeq, state.archiveIntent ?? (state.autoPaused ? state.archivedThroughSeq ?? -1 : state.lastSeenSeq));
@@ -257,7 +258,7 @@ export class AcnFormation {
       control.signal.throwIfAborted();
       const ids = recapClaimIds(part.map((entry) => entry.text));
       const references = new Set<string>(ids);
-      const ordered = [...visible.values()].sort((a, b) => Number(changed.has(b.id)) - Number(changed.has(a.id)) || Number(references.has(b.id)) - Number(references.has(a.id)));
+      const ordered = rankedClaims([...visible.values()], part.map((entry) => entry.text).join('\n'), references, changed);
       let remaining = budget;
       const local = ordered.filter((claim) => {
         const size = Buffer.byteLength(JSON.stringify(claim)) + 1;
@@ -285,6 +286,7 @@ export class AcnFormation {
         for (const half of halves) await analyze(half, smaller);
         return;
       }
+      reuseDuplicates(result, visible);
       for (const claim of result.claims) { changed.set(claim.id, claim); visible.set(claim.id, claim); }
       for (const entity of [...result.claims, ...result.disputes]) occupiedIds.add(entity.id);
       prepared.disputes.push(...result.disputes);

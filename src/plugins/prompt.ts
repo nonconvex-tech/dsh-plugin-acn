@@ -29,10 +29,10 @@ export async function apply(ctx: Context): Promise<void> {
   ctx.effect(() => ctx.acnRuntime.registerBaseline((id, fetchOverview, signal) => sessions.freeze(id, 'clear', undefined, fetchOverview, signal), (header) => sessionAllowed(ctx, knowledge.config, header) ? { 'acn:knowledge': render('knowledge.j2', { agent_id: knowledge.agentId, team: knowledge.mode === 'team' }), 'acn:claim-catalog': sessions.catalog(header.id) } : { 'acn:knowledge': '', 'acn:claim-catalog': '' }));
   ctx.on('agent/created', async ({ agent, source, signal }) => {
     if (!sessionAllowed(ctx, knowledge.config, agent.session.header) || isEvidenceAgent(agent.session.header)) return;
-    await sessions.freeze(agent.session.id, source, agent.session.header.parentSession, 'background', signal);
+    await ctx.acnRuntime.foreground.run(agent.session.id, 'baseline', signal, (budget) => sessions.freeze(agent.session.id, source, agent.session.header.parentSession, 'background', budget));
   });
   ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
-    if (isEvidenceAgent(agent.session.header) || !sessionAllowed(ctx, knowledge.config, agent.session.header)) return next();
+    if (!ctx.acnRuntime.foreground.available(agent.session.id) || isEvidenceAgent(agent.session.header) || !sessionAllowed(ctx, knowledge.config, agent.session.header)) return next();
     const decision = await next();
     if (decision.kind === 'reject') return decision;
     signal.throwIfAborted();
@@ -54,7 +54,7 @@ export async function apply(ctx: Context): Promise<void> {
     if (status === 'idle') for (const [id, admission] of pending) if (admission.sessionId === agent.session.id) pending.delete(id);
   });
   ctx.on('agent/disposed', ({ agent }) => { void sessions.forget(agent.session.id).catch(() => { knowledge.logger.warn('Could not finish session Claim state cleanup.'); }); });
-  for (const agent of ctx.agents.list()) if (sessionAllowed(ctx, knowledge.config, agent.session.header) && !isEvidenceAgent(agent.session.header)) await sessions.freeze(agent.session.id, 'resume', agent.session.header.parentSession, 'background');
+  for (const agent of ctx.agents.list()) if (sessionAllowed(ctx, knowledge.config, agent.session.header) && !isEvidenceAgent(agent.session.header)) await ctx.acnRuntime.foreground.run(agent.session.id, 'baseline', undefined, (budget) => sessions.freeze(agent.session.id, 'resume', agent.session.header.parentSession, 'background', budget));
   ctx.effect(() => () => sessions.flush());
 }
 export default { name, inject, apply };

@@ -60,7 +60,7 @@ it('recovers unfinished groups from legacy successful Dream progress without tre
     const candidate = { group_id: 'unfinished-a', claim_ids: [f.claim.id], kind: 'quality', reason: 'Review candidate.' };
     await f.knowledge.dreamStore().saveProgress(job.id, ProgressSchema.parse({ schemaVersion: 1, discovery: { review: { quality: 'Checked.', evidence: 'No evidence.', consolidation: 'None.' }, candidates: [candidate], sync_candidates: [] }, entries: [{ candidate, status: 'skipped', reason: 'Budget closure.', draft: null, validation: null, review: null }], syncCompleted: [], finished: true, summary: null }));
     await queue.settle(job, 'succeeded', { result: { budgetLimited: true, modelSteps: 1 } });
-    expect((await allActivities(f.knowledge))[0]).toMatchObject({ state: 'succeeded', budgetLimited: true, requiresAttention: true, incompleteCandidates: [{ groupId: 'unfinished-a', claimIds: [f.claim.id] }] });
+    expect((await allActivities(f.knowledge))[0]).toMatchObject({ state: 'succeeded', budgetLimited: true, requiresAttention: false, incompleteCandidates: [{ groupId: 'unfinished-a', claimIds: [f.claim.id] }] });
     expect((await queue.read(job.id))?.state).toBe('succeeded');
   } finally { await f.close(); }
 });

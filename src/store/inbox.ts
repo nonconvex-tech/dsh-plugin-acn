@@ -94,17 +94,27 @@ export class InboxStore {
     });
   }
   // 调用者已持有知识锁；journal 的完整快照用于完成跨进程接管后的旧租约。
-  async validateSnapshotLocked(message: InboxMessage): Promise<string[]> {
+  async snapshotIndex(): Promise<Map<string, string[]>> {
+    const index = new Map<string, string[]>();
+    for (const name of await this.names()) {
+      const id = name.split('.')[0];
+      if (!id) continue;
+      const list = index.get(id) ?? [];
+      list.push(name); index.set(id, list);
+    }
+    return index;
+  }
+  async validateSnapshotLocked(message: InboxMessage, index?: Map<string, string[]>): Promise<string[]> {
     const comparable = (value: InboxMessage) => ({ ...value, handled_at: undefined });
-    const names = (await this.names()).filter((name) => name === `${message.id}.yaml` || name === `${message.id}.done.yaml` || name.startsWith(`${message.id}.processing.`));
+    const names = (index ? index.get(message.id) ?? [] : await this.names()).filter((name) => name === `${message.id}.yaml` || name === `${message.id}.done.yaml` || name.startsWith(`${message.id}.processing.`));
     for (const name of names) {
       const actual = await readYaml(join(this.context.paths.inbox, name), InboxMessageSchema);
       if (!isDeepStrictEqual(comparable(actual), comparable(message))) throw new StoreError('conflict', 'Inbox completion snapshot mismatch.');
     }
     return names;
   }
-  async completeSnapshotLocked(message: InboxMessage): Promise<void> {
-    const names = await this.validateSnapshotLocked(message);
+  async completeSnapshotLocked(message: InboxMessage, index?: Map<string, string[]>): Promise<void> {
+    const names = await this.validateSnapshotLocked(message, index);
     if (!names.includes(`${message.id}.done.yaml`)) await writeYamlAtomic(this.context.paths.doneInbox(message.id), { ...message, handled_at: nowSeconds() }, InboxMessageSchema, this.context.logger);
     for (const name of names) if (name !== `${message.id}.done.yaml`) await removeFile(join(this.context.paths.inbox, name), this.context.logger);
   }

@@ -7,7 +7,7 @@ import { isSubagent } from '../tools/subagent.js';
 import { restoreSessionBinding, sessionSelection } from './session-binding.js';
 import type { SessionSelection } from './session-binding.js';
 
-export async function recentProjectSelection(ctx: Context, current: SessionHeader): Promise<SessionSelection | undefined> {
+export async function recentProjectSelection(ctx: Context, current: SessionHeader, signal?: AbortSignal): Promise<SessionSelection | undefined> {
   if (current.cwd === undefined || isSubagent(current)) return undefined;
   try {
     const persistence = ctx.get('sessionPersistence');
@@ -20,6 +20,7 @@ export async function recentProjectSelection(ctx: Context, current: SessionHeade
     const candidates = [...headers.values()].filter((header) => header.id !== current.id && header.createdAt <= current.createdAt && header.cwd !== undefined && !isSubagent(header));
     candidates.sort((left, right) => right.createdAt - left.createdAt || right.id.localeCompare(left.id));
     for (const header of candidates) {
+      signal?.throwIfAborted();
       if (header.cwd === undefined) continue;
       let path = paths.get(header.cwd);
       if (path === undefined) { path = await canonicalProjectPath(header.cwd); paths.set(header.cwd, path); }

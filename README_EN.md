@@ -71,6 +71,12 @@ After deployment, the administrator supplies an Agent ID, both service URLs, and
 
 In team mode, formed Claims and Disputes are shared with Maintainer. Router results are candidates for the assistant to assess; the Agent processes team suggestions against its local knowledge. Traces are not uploaded directly to the team. Knowledge processing uses the selected model provider. Open **Knowledge and activity → Activity** to check local changes and team delivery separately.
 
+## Chat and background work
+
+When the knowledge store is busy, chat can continue. If no usable snapshot is available, ACN skips knowledge injection and writes for that turn and tries again on the next turn. Activity shows current team deliveries, retries and acknowledgements of older Inbox failures.
+
+Dream allows up to 100 exploration requests and 8 closing requests by default. Above 200 personal active or stale claims, it aims for 120 while preserving distinct knowledge. See the [user guide](docs/user_guide.md) for trigger conditions.
+
 ## Maintenance and development
 
 - [User guide, in Chinese](docs/user_guide.md): everyday operations with DSH screenshots.

@@ -1,4 +1,5 @@
 // 使用同名锁目录提供跨进程互斥，并检查知识锁到队列锁的获取顺序。
+import { reportPhase } from './diagnostics.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
@@ -50,7 +51,13 @@ export async function withFileLock<T>(path: string, action: () => Promise<T>, op
   const held = heldLocks.getStore() ?? [];
   // 同一知识根中的这两个路径按字典序排列，与约定的锁顺序一致。
   if (held.some((previous) => previous >= lockPath)) throw new StoreError('lock_order', `Lock order violation: ${lockPath}`);
-  const lease = await acquireFileLease(lockPath, options);
+  const start = performance.now();
+  const lease = await acquireFileLease(lockPath, options).catch((error: unknown) => {
+    if (options.timeoutMs !== 0) reportPhase('lock_wait', start, options.signal?.aborted ? 'cancelled' : error instanceof LockTimeoutError ? 'lock_timeout' : 'lock_error');
+    throw error;
+  });
+  reportPhase('lock_wait', start);
+  const acquired = performance.now();
   let outcome: { ok: true; value: T } | { ok: false; error: unknown };
   try {
     const result = await heldLocks.run([...held, lockPath], action);
@@ -61,6 +68,7 @@ export async function withFileLock<T>(path: string, action: () => Promise<T>, op
   }
   try { await lease.release(); }
   catch (error) { if (outcome.ok) outcome = { ok: false, error: new StoreError('lock_compromised', `Cannot release lock: ${lockPath}`, { cause: error }) }; }
+  reportPhase('lock_held', acquired);
   if (!outcome.ok) throw outcome.error;
   return outcome.value;
 }

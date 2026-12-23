@@ -19,12 +19,12 @@ export class ClaimEditStore {
     if (parsed.target.holder !== this.context.agentId) throw new StoreError('ownership', 'Pending edit belongs to another agent.');
     await writeYamlAtomic(this.context.paths.claimEditPending, parsed, PendingClaimEditSchema, this.context.logger);
   }
-  async recover(): Promise<'none' | 'discarded' | 'queued'> {
+  async recover(signal?: AbortSignal): Promise<'none' | 'discarded' | 'queued'> {
     if (this.context.mode === 'solo') return 'none';
     // 无 pending 时不创建知识目录和锁。
     const load = () => readYamlOr(this.context.paths.claimEditPending, PendingClaimEditSchema, () => null);
     if (await load() === null) return 'none';
-    return withFileLock(this.context.paths.knowledgeLock, () => this.recoverLocked(), { timeoutMs: this.context.lockTimeoutMs });
+    return withFileLock(this.context.paths.knowledgeLock, () => this.recoverLocked(), { timeoutMs: this.context.lockTimeoutMs, signal });
   }
   // 调用者已持知识锁；修订事务必须在同一临界区恢复上一条未完成编辑。
   async recoverLocked(): Promise<'none' | 'discarded' | 'queued'> {

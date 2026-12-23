@@ -1,7 +1,8 @@
 // 交付使用单飞租约；网络期间不持知识锁或 pending 锁，成功按精确版本清理。
+import { traceCall } from '../store/diagnostics.js';
 import type { StoreContext } from '../store/context.js';
 import { acquireFileLease } from '../store/lock.js';
-import { LockTimeoutError } from '../store/errors.js';
+import { LockTimeoutError, StoreError, hasCode } from '../store/errors.js';
 import { DeliveryStatusStore } from '../store/delivery-status.js';
 import { ClaimStore } from '../store/claims.js';
 import { withFileLock } from '../store/lock.js';
@@ -16,7 +17,16 @@ import { nowSeconds } from '../protocol/time.js';
 import { claimRevision } from '../protocol/revision.js';
 
 export interface DeliveryReport { deliveredClaims: number; deliveredDisputes: number; pendingClaims: number; pendingDisputes: number; warnings: string[] }
+// 仅跟踪本进程实际发出的请求。持久回执和待投版本仍以台账为准。
+const sending = new Map<string, string>();
+export function delivering(root: string): string | undefined { return sending.get(root); }
 export class UploadDelivery {
+  private async send<T>(id: string, action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const root = this.context.paths.root;
+    sending.set(root, id);
+    try { return await traceCall(this.context.logger, 'delivery_network', action, signal); }
+    finally { sending.delete(root); }
+  }
   constructor(readonly context: StoreContext, readonly team: TeamFacade | null) {}
   async deliver(signal?: AbortSignal): Promise<DeliveryReport> {
     const report: DeliveryReport = { deliveredClaims: 0, deliveredDisputes: 0, pendingClaims: 0, pendingDisputes: 0, warnings: [] };
@@ -35,19 +45,34 @@ export class UploadDelivery {
         let progressed = false;
         for (const queued of (await queue.read()).claims.filter((claim) => initialIds.has(claim.id))) {
           signal?.throwIfAborted(); lease.check();
+          if (attempted.has(queued.id)) continue;
           let current;
           try {
-            current = await withFileLock(this.context.paths.knowledgeLock, async () => { await ensureKnowledgeReady(this.context.paths.root); return new ClaimStore(this.context).list(); }, { timeoutMs: 0 });
+            current = await withFileLock(this.context.paths.knowledgeLock, async () => {
+              await ensureKnowledgeReady(this.context.paths.root);
+              const pending = await queue.read();
+              const claim = pending.claims.find((item) => item.id === queued.id);
+              if (!claim) return null;
+              const groups = pending.consolidations ?? [];
+              const ids = relatedIds(groups);
+              const store = new ClaimStore(this.context);
+              const values = [];
+              // 普通投递仅重读当前项，整合时补读依赖链，仍逐项核对实时精确版本。
+              for (const id of ids.has(claim.id) ? ids : [claim.id]) {
+                try { values.push(await store.read(id)); }
+                catch (error) { if (!(error instanceof StoreError && (error.kind === 'decode' || hasCode(error.cause, 'ENOENT')))) throw error; }
+              }
+              return { pending, claim, values };
+            }, { timeoutMs: 0, signal });
           } catch (error) { if (!(error instanceof LockTimeoutError || error instanceof KnowledgeBusy)) throw error; continue; }
-          const pending = await queue.read();
-          const claim = pending.claims.find((claim) => claim.id === queued.id); if (claim === undefined) continue;
-          if (attempted.has(claim.id)) continue;
+          if (!current) continue;
+          const { claim, pending, values } = current;
           // 单人期间的修改没有团队授权，也可能包含尚未交付的整合；保留旧项待确认。
-          if (!current.some((value) => sameClaim(value, claim))) { await status.record({ kind: 'claim', id: claim.id, reason: 'version' }); report.warnings.push(`Claim ${claim.id} 的待上传版本与本地不一致，已暂停该项；请在团队模式确认修订后重试。`); continue; }
-          if (relatedIds(pending.consolidations ?? []).has(claim.id) && !consolidationReady(claim, pending.consolidations ?? [], pending.acknowledgements ?? [], current)) { await status.record({ kind: 'claim', id: claim.id, reason: 'dependency' }); continue; }
+          if (!values.some((value) => sameClaim(value, claim))) { await status.record({ kind: 'claim', id: claim.id, reason: 'version' }); report.warnings.push(`Claim ${claim.id} 的待上传版本与本地不一致，已暂停该项；请在团队模式确认修订后重试。`); continue; }
+          if (relatedIds(pending.consolidations ?? []).has(claim.id) && !consolidationReady(claim, pending.consolidations ?? [], pending.acknowledgements ?? [], values)) { await status.record({ kind: 'claim', id: claim.id, reason: 'dependency' }); continue; }
           attempted.add(claim.id); progressed = true;
           try {
-            await team.request('maintainer', () => team.maintainer.upload(claim, signal));
+            await this.send(claim.id, () => team.request('maintainer', () => team.maintainer.upload(claim, signal)), signal);
             lease.check(); await status.acknowledge('claim', claim.id, claimRevision(claim), team.maintainer.http.endpoint); await queue.removeDeliveredClaims([claim]); report.deliveredClaims += 1;
           } catch (error) { if (!(error instanceof TeamError)) throw error; if (error.kind !== 'cancelled') await status.record({ kind: 'claim', id: claim.id, reason: error.kind === 'legacy_route' ? 'client' : error.kind, ...(error.status === undefined ? {} : { status: error.status }) }); report.warnings.push(error.message); if (error.kind === 'auth' || error.kind === 'cancelled') { stopped = true; break; } }
         }
@@ -62,7 +87,7 @@ export class UploadDelivery {
         try {
           const recorded = (await ledger.read()).reported_claim_sets[reportedClaimSetKey(dispute.claims)];
           if (recorded === undefined) {
-            await team.request('maintainer', () => team.maintainer.report(dispute, signal));
+            await this.send(dispute.id, () => team.request('maintainer', () => team.maintainer.report(dispute, signal)), signal);
             lease.check(); await status.acknowledge('dispute', dispute.id, disputeVersion(dispute), team.maintainer.http.endpoint); await ledger.record(dispute.claims, dispute.id, nowSeconds()); report.deliveredDisputes += 1;
           }
           await queue.removeDeliveredDisputes([dispute]); await status.clear('dispute', dispute.id);

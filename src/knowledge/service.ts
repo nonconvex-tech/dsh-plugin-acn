@@ -1,5 +1,6 @@
 // 知识服务拥有本地浏览、CAS 修订和形成批次提交；网络传输由独立模块负责。
 import fs from 'node:fs/promises';
+import { traceCall } from '../store/diagnostics.js';
 import { createHash } from 'node:crypto';
 import type { ResolvedConfig } from '../config.js';
 import type { AgentId, ClaimId, TraceId } from '../protocol/ids.js';
@@ -59,15 +60,18 @@ export class AcnKnowledge {
     if (this.storeContext === null) throw new KnowledgeError('unconfigured', 'Configure agentId on the acn-knowledge row first.');
     return this.storeContext;
   }
-  async initialize(): Promise<void> {
+  async initialize(signal?: AbortSignal): Promise<void> {
     if (!this.configured) return;
     if ((await historicalKnowledge(this.context())).applications.some((record) => record.state === 'prepared')) throw new KnowledgeError('conflict', '知识目录还有未完成的历史提交，请先在原程序完成处理；当前插件不会重放旧任务。');
-    await new PresentationStore(this.context()).initialize();
+    await new PresentationStore(this.context()).initialize(signal);
     await cleanupAtomicTemps(this.context().paths.root, this.logger);
-    await new DreamStore(this.context()).recover();
-    await new ClaimEditStore(this.context()).recover();
-    await new FormationStore(this.context()).recover();
-    await new InboxEffectStore(this.context()).recover();
+    await traceCall(this.logger, 'recovery', () => this.recover(signal), signal);
+  }
+  private async recover(signal?: AbortSignal) {
+    await new DreamStore(this.context()).recover(signal);
+    await new ClaimEditStore(this.context()).recover(signal);
+    await new FormationStore(this.context()).recover(signal);
+    await new InboxEffectStore(this.context()).recover(signal);
   }
   async snapshot(signal?: AbortSignal, lockTimeoutMs?: number): Promise<{ claims: Claim[]; version: KnowledgeVersion }> {
     return this.consistentRead(async () => {

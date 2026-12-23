@@ -9,8 +9,8 @@ export class PresentationStore {
   private readonly path: string;
   constructor(private readonly context: StoreContext) { this.path = join(context.paths.root, 'presentation.yaml'); }
   read() { return readYamlOr(this.path, Schema, () => null); }
-  async initialize(): Promise<void> {
-    await withFileLock(`${this.path}.lock`, async () => { if (await this.read() === null) await writeYamlAtomic(this.path, { schemaVersion: 1, baselineAt: Date.now(), seen: {} }, Schema, this.context.logger); });
+  async initialize(signal?: AbortSignal): Promise<void> {
+    await withFileLock(`${this.path}.lock`, async () => { if (await this.read() === null) await writeYamlAtomic(this.path, { schemaVersion: 1, baselineAt: Date.now(), seen: {} }, Schema, this.context.logger); }, { signal });
   }
   async acknowledge(id: string, version: number): Promise<void> {
     await withFileLock(`${this.path}.lock`, async () => {

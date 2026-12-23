@@ -1,4 +1,6 @@
 // 真实宿主验证知识刷新暂缓不结束编码，游标在后续通知准入后才推进。
+import { join } from 'node:path';
+import { AgentPaths, agentHomePath } from '../../src/store/paths.js';
 import { describe, expect, it, vi } from 'vitest';
 import { KnowledgeBusy } from '../../src/knowledge/alignment.js';
 import { LockTimeoutError } from '../../src/store/errors.js';
@@ -10,6 +12,23 @@ import { ScriptAdapter, textResponse } from './adapter.js';
 import { flowHarness, turn } from './harness.js';
 
 describe('foreground knowledge refresh conflicts', () => {
+  it('admits a cold chat under a real lock and restores the same identity next turn', async () => {
+    const adapter = new ScriptAdapter([textResponse('Chat remained available.'), textResponse('Next request.')]);
+    const f = await flowHarness(adapter, { config: { upstream: 'coding', upstreams: { coding: { agentId: 'agent-a' } }, dream: { enabled: false } } });
+    const path = new AgentPaths(agentHomePath(join(f.root, 'knowledge'), 'agent-a', 'coding')).knowledgeLock;
+    let held = true;
+    const lease = await acquireFileLease(path);
+    try {
+      const start = performance.now();
+      const agent = await f.create(); await turn(agent);
+      expect(performance.now() - start).toBeLessThan(3000);
+      expect(adapter.requests).toHaveLength(1);
+      expect(JSON.stringify(adapter.requests[0])).not.toContain('consult_router');
+      await lease.release(); held = false;
+      await turn(agent); expect(adapter.requests).toHaveLength(2);
+      expect(f.ctx.acnRuntime.foreground.available(agent.session.id)).toBe(true);
+    } finally { if (held) await lease.release(); await f.close(); }
+  });
   it('cancels a restored upstream baseline blocked on knowledge without making a model request', async () => {
     const adapter = new ScriptAdapter([]); const f = await flowHarness(adapter, { config: { upstream: 'coding', upstreams: { coding: { agentId: 'agent-a' } }, dream: { enabled: false } } });
     let release = async () => {}; let restore = () => {};

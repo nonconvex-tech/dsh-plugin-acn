@@ -26,7 +26,7 @@ export async function apply(ctx: Context): Promise<void> {
   ctx.provide('acnFormation', service);
   if (!knowledge.active) { ctx.effect(() => () => service.close()); return; }
   ctx.on('session/event', (session, event) => {
-    if (sessionAllowed(ctx, knowledge.config, session.header) && !isSubagent(session.header)) {
+    if (ctx.acnRuntime.foreground.available(session.id) && sessionAllowed(ctx, knowledge.config, session.header) && !isSubagent(session.header)) {
       const projection = projectEvent(event); const until = compactionEnd(event);
       if (Object.keys(projection).length > 0 || until !== undefined) service.capture(session.id, projection, until);
     }
