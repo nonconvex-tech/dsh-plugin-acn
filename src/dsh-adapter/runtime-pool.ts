@@ -332,7 +332,7 @@ export class RuntimePool {
     this.starting.set(identity, done);
     void done.then(() => { if (this.starting.get(identity) === done) this.starting.delete(identity); });
     this.runtimes.set(runtimeId, creating);
-    void creating.then((runtime) => { if (!this.closed) this.ready.set(runtimeId, runtime); }, () => {});
+    void creating.then((runtime) => { if (!this.closed) this.ready.set(runtimeId, runtime); else void runtime.close().catch(() => this.ctx.logger.warn('ACN late runtime disposal failed.')); }, () => {});
     void creating.catch(() => { if (this.runtimes.get(runtimeId) === creating) this.runtimes.delete(runtimeId); });
     return creating;
   }
@@ -364,6 +364,7 @@ export class RuntimePool {
       }
     }, close: async () => { await runtime.formation.close(); await runtime.inbox.close(); await runtime.dream.close(); await catalog.flush(); await uploads.close(); await knowledge.jobs?.close(); await knowledge.team?.close(); } };
     try {
+      this.foreground.signal.throwIfAborted();
       const identity = identityOf(config);
       const previous = this.workers.get(identity);
       if (previous !== undefined) {
@@ -547,7 +548,7 @@ export class RuntimePool {
       if (source === 'startup') markSessionEligible(ctx, agent.session.header);
       await traceCall(ctx.logger, 'identity', () => this.bind(agent.session.header), signal);
       this.prefer(agent.session.header);
-      await this.foreground.run(agent.session.id, 'created', signal, (budget) => this.attach(agent.session.header, source, true, budget));
+      if (!this.isBase(this.key(agent.session.header))) await this.foreground.run(agent.session.id, 'created', signal, (budget) => this.attach(agent.session.header, source, true, budget));
       if (source === 'resume') this.resumed.add(agent.session.id);
       return undefined;
     }, signal));
@@ -606,10 +607,10 @@ export class RuntimePool {
       if (config !== undefined && !this.preferredWorkers.has(identityOf(config))) this.prefer(agent.session.header);
     }
     await Promise.all(existing.map(async (agent) => {
-      await this.foreground.run(agent.session.id, 'resume', undefined, (budget) => this.attach(agent.session.header, 'resume', false, budget));
+      if (!this.isBase(this.key(agent.session.header))) await this.foreground.run(agent.session.id, 'resume', undefined, (budget) => this.attach(agent.session.header, 'resume', false, budget));
       this.resumed.add(agent.session.id);
     }));
   }
   private schedule(action: () => Promise<unknown>): void { if (this.closed) return; this.pending = this.pending.then(action).then(() => {}).catch(() => { this.ctx.logger.warn('Could not persist a connection runtime event.'); }); }
-  async close(): Promise<void> { this.closed = true; this.foreground.close(); for (const entry of this.unboundTools.values()) entry.release(); this.unboundTools.clear(); for (const sync of this.syncTasks.values()) sync.controller.abort(); await this.pending; await Promise.allSettled([...this.syncTasks.values()].map(({ task }) => task)); const runtimes = await Promise.allSettled([...this.runtimes.values()]); for (const result of runtimes) if (result.status === 'fulfilled') await result.value.close(); }
+  async close(): Promise<void> { this.closed = true; this.foreground.close(); for (const entry of this.unboundTools.values()) entry.release(); this.unboundTools.clear(); for (const sync of this.syncTasks.values()) sync.controller.abort(); await this.pending; await Promise.allSettled([...this.syncTasks.values()].map(({ task }) => task)); await Promise.allSettled([...this.ready.values()].map((runtime) => runtime.close())); }
 }

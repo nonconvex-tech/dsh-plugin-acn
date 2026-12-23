@@ -48,7 +48,7 @@ export class DreamSession {
     const input = claimInput(live, undefined, state.rotation);
     // 旧额度批次只作历史信息；恢复和手动触发都不得重置同一任务的额度。
     if (progress.autonomy === undefined) progress.autonomy = { steps: 0, epoch: 0, limit: knowledge.config.dream.maxModelSteps,
-      closing_limit: knowledge.config.dream.maxWrapUpSteps, initial_count: live.length,
+      closing_limit: knowledge.config.dream.maxWrapUpSteps, initial_count: live.length, initial_bytes: Buffer.byteLength(JSON.stringify(live)),
       shrink: live.length > DREAM_THRESHOLD || Boolean(state.shrink_pending && live.length > DREAM_TARGET), read_ids: input.loaded.map((claim) => claim.id) };
     const claims = [...origin.claims];
     // 已完成组按版本时间恢复到最新自身写入，不把并发外部修改当作新的授权。
@@ -156,7 +156,7 @@ export class DreamSession {
       targetCount: budget?.shrink ? DREAM_TARGET : null, loadedCount: budget?.read_ids.length ?? 0,
       reviewedCount: reviewedIds.size,
       mergedGroups: reviewed.filter((entry) => entry.status === 'executed' && entry.candidate.kind === 'consolidation').length,
-      activeBytes: Buffer.byteLength(JSON.stringify(live)), compactions: budget?.epoch ?? 0 };
+      beforeBytes: budget?.initial_bytes ?? null, activeBytes: Buffer.byteLength(JSON.stringify(live)), compactions: budget?.epoch ?? 0 };
   }
   async compact(): Promise<void> {
     await this.pending;

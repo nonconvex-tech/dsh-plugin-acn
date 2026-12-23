@@ -30,7 +30,7 @@ export function activitySummary(item: Activity, c: Copy): string {
   }
   if (!unchanged && item.summaryInfo !== undefined) return displayMessage(item.summary, c, item.summaryInfo);
   const labels: Record<string, string> = { claimCount: 'Claims updated', disputeCount: 'Disputes formed', traceCount: 'Traces formed', applied: 'Claims updated', handled: 'Inbox items handled', uploadedClaims: 'Claims delivered', reportedDisputes: 'Disputes reported', modelSteps: 'Exploration requests', wrapUpSteps: 'Closing requests',
-    beforeCount: 'Before', afterCount: 'After', targetCount: 'Target', loadedCount: 'Read', reviewedCount: 'Reviewed', mergedGroups: 'Merged groups', retiredCount: 'Retired', remainingCount: 'Unreviewed', activeBytes: 'Active bytes', compactions: 'Context refreshes', pendingClaims: 'Claims pending at completion', pendingDisputes: 'Disputes pending at completion' };
+    beforeCount: 'Before', afterCount: 'After', targetCount: 'Target', loadedCount: 'Read', reviewedCount: 'Reviewed', mergedGroups: 'Merged groups', retiredCount: 'Retired', remainingCount: 'Unreviewed', beforeBytes: 'Bytes before', activeBytes: 'Bytes after', compactions: 'Context refreshes', pendingClaims: 'Claims pending at completion', pendingDisputes: 'Disputes pending at completion' };
   const counts = Object.entries(item.counts ?? {}).map(([key, value]) => `${labels[key] ?? key}: ${value}`);
   if (unchanged) return ['No knowledge changes.', ...counts].join(' ');
   if (counts.length) return counts.join('; ');

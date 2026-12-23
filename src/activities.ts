@@ -18,7 +18,7 @@ import { historicalKnowledge } from './store/history.js';
 
 const Incomplete = z.object({ groupId: z.string(), claimIds: z.array(ClaimIdSchema), reason: z.string() });
 const labels: Record<string, string> = { claimCount: '更新 Claim', disputeCount: '形成争议', traceCount: '形成来源', applied: '更新 Claim', handled: '处理收件', uploadedClaims: '已投递 Claim', reportedDisputes: '已上报争议', modelSteps: '探索请求', wrapUpSteps: '收尾请求',
-  beforeCount: '整理前', afterCount: '整理后', targetCount: '目标', loadedCount: '已读取', reviewedCount: '已审阅', mergedGroups: '合并组数', activeBytes: '有效知识字节', compactions: '上下文精简次数',
+  beforeCount: '整理前', afterCount: '整理后', targetCount: '目标', loadedCount: '已读取', reviewedCount: '已审阅', mergedGroups: '合并组数', beforeBytes: '整理前字节数', activeBytes: '有效知识字节', compactions: '上下文精简次数',
   retiredCount: '已废弃', remainingCount: '待审阅', pendingClaims: '当时待投 Claim', pendingDisputes: '当时待上报争议' };
 const publicResult = (result: unknown): Record<string, unknown> => result !== null && typeof result === 'object' ? result as Record<string, unknown> : {};
 export function activityDetails(result: unknown) {

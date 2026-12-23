@@ -7,11 +7,38 @@ import { LockTimeoutError } from '../../src/store/errors.js';
 import { ClaimStore } from '../../src/store/claims.js';
 import { acquireFileLease } from '../../src/store/lock.js';
 import { SessionStateStore, VersionedDocumentSchema } from '../../src/store/session-state.js';
+import { AcnKnowledge } from '../../src/knowledge/service.js';
 import { KnowledgeSessions } from '../../src/knowledge/sessions.js';
 import { ScriptAdapter, textResponse } from './adapter.js';
 import { flowHarness, turn } from './harness.js';
 
 describe('foreground knowledge refresh conflicts', () => {
+  it('isolates stalled initialization across identities and rejects late attachment after disposal', async () => {
+    const f = await flowHarness(new ScriptAdapter([]), { config: { upstream: 'coding', upstreams: { coding: { agentId: 'agent-a' }, review: { agentId: 'agent-b' } }, dream: { enabled: false } } });
+    let entered = false;
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const init = vi.spyOn(AcnKnowledge.prototype, 'initialize').mockImplementationOnce(async (signal) => {
+      entered = true;
+      await gate;
+      signal?.throwIfAborted();
+    });
+    const pool = f.ctx.acnRuntime;
+    const late = pool.activate('coding').then(() => true, () => false);
+    try {
+      await vi.waitFor(() => expect(entered).toBe(true));
+      let disposed = false;
+      const other = pool.activate('review').then(async (knowledge) => {
+        expect(knowledge.config.agentId).toBe('agent-b');
+        await pool.close();
+        disposed = true;
+      });
+      await vi.waitFor(() => expect(disposed).toBe(true), { timeout: 2500 });
+      await other;
+      release();
+      expect(await late).toBe(false);
+    } finally { release(); init.mockRestore(); await f.close(); }
+  });
   it('admits a cold chat under a real lock and restores the same identity next turn', async () => {
     const adapter = new ScriptAdapter([textResponse('Chat remained available.'), textResponse('Next request.')]);
     const f = await flowHarness(adapter, { config: { upstream: 'coding', upstreams: { coding: { agentId: 'agent-a' } }, dream: { enabled: false } } });
