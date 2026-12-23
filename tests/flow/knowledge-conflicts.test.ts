@@ -1,5 +1,7 @@
 // 真实宿主验证知识刷新暂缓不结束编码，游标在后续通知准入后才推进。
-import { join } from 'node:path';
+import fs from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { beginRecovery } from '../../src/store/recovery.js';
 import { AgentPaths, agentHomePath } from '../../src/store/paths.js';
 import { describe, expect, it, vi } from 'vitest';
 import { KnowledgeBusy } from '../../src/knowledge/alignment.js';
@@ -108,6 +110,29 @@ describe('foreground knowledge refresh conflicts', () => {
       failures = 0; await turn(agent); await turn(agent);
       expect(endings).toEqual(['completed', 'completed', 'completed']); expect(notices).toHaveLength(1); expect(notices[0]).toContain('newly-committed-rule');
     } finally { restore(); await f.close(); }
+  });
+  it.each([false, true])('keeps an existing chat usable without admitting a damaged inbox transaction (upstreams=%s)', async (upstreams) => {
+    const adapter = new ScriptAdapter([textResponse('Continued.'), textResponse('Recovered.')]);
+    const f = await flowHarness(adapter, { config: { ...(upstreams ? { upstream: 'coding', upstreams: { coding: { agentId: 'agent-a' } } } : {}), dream: { enabled: false } } });
+    try {
+      const agent = await f.create();
+      const knowledge = (await f.ctx.acnRuntime.service(agent.session.header)).knowledge;
+      const context = knowledge.context();
+      const path = context.paths.inboxEffect('inbox_00000001');
+      await fs.mkdir(dirname(path), { recursive: true });
+      await beginRecovery(context, 'inbox');
+      await fs.writeFile(path, 'invalid: [');
+      await expect(knowledge.snapshot()).rejects.toMatchObject({ kind: 'decode' });
+      await turn(agent);
+      expect(adapter.requests).toHaveLength(1);
+      expect(await fs.readFile(path, 'utf8')).toBe('invalid: [');
+      await expect(knowledge.snapshot()).rejects.toMatchObject({ kind: 'decode' });
+      await fs.unlink(path);
+      await new ClaimStore(context).write({ ...f.claim, name: 'recovered-rule' });
+      await turn(agent);
+      expect(adapter.requests).toHaveLength(2);
+      expect(JSON.stringify(adapter.requests[1])).toContain('recovered-rule');
+    } finally { await f.close(); }
   });
   it('preserves a real storage error instead of treating every refresh failure as temporary', async () => {
     const adapter = new ScriptAdapter([]); const f = await flowHarness(adapter);

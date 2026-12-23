@@ -8,7 +8,7 @@ import type { ScopesOverviewSnapshot } from '../protocol/router.js';
 import { catalogWithOverview, formatScopeOverview, renderCatalog } from './catalog.js';
 import { ClaimIndexSchema, changeNotice, claimIndex } from './changes.js';
 import { KnowledgeBusy } from './alignment.js';
-import { LockTimeoutError } from '../store/errors.js';
+import { LockTimeoutError, StoreError, storageFailure } from '../store/errors.js';
 
 const VersionSchema = z.object({ claimsDigest: z.string() });
 const CatalogSchema = z.object({ text: z.string(), scopeOverview: z.string().optional(), knowledgeVersion: VersionSchema, createdAt: z.string(), baseline: ClaimIndexSchema });
@@ -115,7 +115,13 @@ export class KnowledgeSessions {
         return { text: changeNotice(snapshot.version.claimsDigest, state.catalog.baseline, current, state.knownClaims ?? state.catalog.baseline), version: snapshot.version, knownClaims: { ...state.knownClaims, ...current } };
       } catch (error) {
         signal?.throwIfAborted();
-        if (!(error instanceof KnowledgeBusy || error instanceof LockTimeoutError)) throw error;
+        if (error instanceof KnowledgeBusy || error instanceof LockTimeoutError) continue;
+        // 已有同一身份的冻结目录。增量读取失败只撤回本次通知，存储层继续拒绝不完整的读写。
+        if (error instanceof StoreError && (error.kind === 'decode' || error.kind === 'conflict')) {
+          this.knowledge.logger.warn('ACN change notification unavailable code=' + storageFailure(error).kind);
+          return null;
+        }
+        throw error;
       }
     }
     this.knowledge.logger.debug('Knowledge refresh deferred while a local commit is busy.'); return null;
