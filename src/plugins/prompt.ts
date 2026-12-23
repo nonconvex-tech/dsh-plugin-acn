@@ -55,7 +55,7 @@ export async function apply(ctx: Context): Promise<void> {
   });
   ctx.on('agent/disposed', ({ agent }) => { void sessions.forget(agent.session.id).catch(() => { knowledge.logger.warn('Could not finish session Claim state cleanup.'); }); });
   await Promise.all(ctx.agents.list().map(async (agent) => {
-    if (sessionAllowed(ctx, knowledge.config, agent.session.header) && !isEvidenceAgent(agent.session.header)) await ctx.acnRuntime.foreground.run(agent.session.id, 'baseline', undefined, (budget) => sessions.freeze(agent.session.id, 'resume', agent.session.header.parentSession, 'background', budget));
+    if (sessionAllowed(ctx, knowledge.config, agent.session.header) && !isEvidenceAgent(agent.session.header)) await ctx.acnRuntime.foreground.run(agent.session.id, 'baseline', undefined, (budget) => sessions.freeze(agent.session.id, 'resume', agent.session.header.parentSession, 'background', budget), 'warmup');
   }));
   ctx.effect(() => () => sessions.flush());
 }

@@ -59,8 +59,8 @@ export class JobQueue {
       return job;
     });
   }
-  recoverRunning(): Promise<void> { return this.locked(async () => {
-    for (const job of await this.list()) if (job.state === 'running') await this.write({ ...job, state: 'queued', updatedAt: Date.now() });
+  recoverRunning(exclude?: ReadonlySet<string>): Promise<void> { return this.locked(async () => {
+    for (const job of await this.list()) if (job.state === 'running' && !exclude?.has(job.id)) await this.write({ ...job, state: 'queued', updatedAt: Date.now() });
   }); }
   covers(covering: Job, covered: Job): boolean {
     const end = covering.payload['untilSeq'];
@@ -84,7 +84,7 @@ export class JobQueue {
       return true;
     }
   }
-  claim(kinds: ReadonlySet<JobKind>): Promise<Job | null> { return this.locked(async () => {
+  claim(kinds: ReadonlySet<JobKind>, pending?: ReadonlyMap<string, readonly [Job, ...unknown[]]>): Promise<Job | null> { return this.locked(async () => {
     const now = Date.now();
     const all = await this.list();
     // 写入跳过意图之后才移动游标。按 queue → knowledge → session 的顺序恢复中断的操作。
@@ -99,7 +99,15 @@ export class JobQueue {
       }
     }
     const jobs: Job[] = [];
+    const waiting = new Set<string>();
+    if (pending) for (const [job] of pending.values()) {
+      if (job.sessionId && (job.kind === 'recap' || job.kind === 'finalize')) waiting.add(job.sessionId);
+    }
     for (const job of all) {
+      // 如果上次写盘已成功但解锁失败，先确认状态再允许同一任务重新领取。
+      if (pending?.has(job.id)) continue;
+      // 同一会话的上一段尚未写回结果时，保留处理顺序；其他会话照常消费。
+      if (job.sessionId && waiting.has(job.sessionId) && (job.kind === 'recap' || job.kind === 'finalize')) continue;
       if (runnableJob(job, kinds, now) && !await this.formationBlocked(job, all)) jobs.push(job);
     }
     jobs.sort((a, b) => jobPriority[a.kind] - jobPriority[b.kind] || (a.ordinal !== undefined && b.ordinal !== undefined ? a.ordinal - b.ordinal : a.createdAt - b.createdAt) || a.id.localeCompare(b.id));
@@ -111,9 +119,10 @@ export class JobQueue {
   }); }
   settle(job: Job, state: Job['state'], details: Partial<Pick<Job, 'lastError' | 'lastErrorKind' | 'nextRunAt' | 'result' | 'attempts'>> = {}): Promise<void> { return this.locked(async () => {
     const current = await this.read(job.id);
-    if (job.state === 'running' && (job.kind === 'recap' || job.kind === 'finalize') &&
-      current && (current.state !== 'running' || current.updatedAt !== job.updatedAt)) return;
-    if (current?.state === 'cancelled' || current?.state === 'skipping' || current?.state === 'skipped' || current?.state === 'queued' && job.state === 'running') return;
+    // 写入已经落盘但释放锁失败时，重试不能覆盖终态、手动操作或新一轮领取。
+    if (job.state === 'running' && (current?.state !== 'running' || current.attempts !== job.attempts ||
+      (job.kind === 'recap' || job.kind === 'finalize') && current.updatedAt !== job.updatedAt)) return;
+    if (current?.state === 'cancelled' || current?.state === 'skipping' || current?.state === 'skipped') return;
     const next = { ...job, payload: current?.payload ?? job.payload, state, updatedAt: Date.now() };
     delete next.lastError; delete next.lastErrorKind; delete next.nextRunAt; delete next.result;
     await this.write({ ...next, ...details });

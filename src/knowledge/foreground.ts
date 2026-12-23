@@ -7,7 +7,7 @@ import { StoreError } from '../store/errors.js';
 
 export class Foreground {
   private readonly lifetime = new AbortController();
-  private readonly active = new Map<string, { controller: AbortController; task: Promise<boolean> }>();
+  private readonly active = new Map<string, { controller: AbortController; task: Promise<boolean>; required: boolean }>();
   private readonly deferred = new Set<string>();
   get signal(): AbortSignal { return this.lifetime.signal; }
   available(id: string): boolean { return !this.signal.aborted && !this.deferred.has(id); }
@@ -18,11 +18,14 @@ export class Foreground {
   }
   close(): void { this.lifetime.abort(); this.active.clear(); this.deferred.clear(); }
   constructor(private readonly logger: StoreLogger) {}
-  async run(id: string, phase: string, parent: AbortSignal | undefined, prepare: (signal: AbortSignal) => Promise<void>): Promise<boolean> {
+  async run(id: string, phase: string, parent: AbortSignal | undefined, prepare: (signal: AbortSignal) => Promise<void>, mode: 'turn' | 'warmup' = 'turn'): Promise<boolean> {
     parent?.throwIfAborted();
     if (!this.available(id)) return false;
     const pending = this.active.get(id);
-    if (pending) return parent ? abortable(pending.task, parent) : pending.task;
+    if (pending) {
+      if (mode === 'turn') pending.required = true;
+      return parent ? abortable(pending.task, parent) : pending.task;
+    }
     const start = performance.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 800);
@@ -32,8 +35,10 @@ export class Foreground {
       .catch((error: unknown) => {
         parent?.throwIfAborted();
         if (error instanceof JobError && error.kind === 'identity') throw error;
-        if (this.active.get(id)?.controller === controller && !this.signal.aborted) {
-          this.deferred.add(id);
+        const current = this.active.get(id);
+        if (current?.controller === controller && !this.signal.aborted) {
+          // 空闲重载不消耗下一轮的准入机会。已有前台请求等待同一任务时仍整轮一致地降级。
+          if (current.required) this.deferred.add(id);
           const kind = signal.aborted ? 'deadline' : error instanceof JobError || error instanceof StoreError ? error.kind : 'unavailable';
           this.logger.warn(`ACN foreground deferred phase=${phase} code=${kind} elapsed_ms=${Math.round(performance.now() - start)}`);
         }
@@ -42,7 +47,7 @@ export class Foreground {
         clearTimeout(timer);
         if (this.active.get(id)?.controller === controller) this.active.delete(id);
       });
-    this.active.set(id, { controller, task });
+    this.active.set(id, { controller, task, required: mode === 'turn' });
     return task;
   }
 }

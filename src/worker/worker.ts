@@ -20,6 +20,8 @@ export class DurableWorker {
   private closed = false;
   private started = false;
   private nextAcquire = 0;
+  private readonly unpublished = new Map<string, Parameters<JobQueue['settle']>>();
+  private interruptedClaim = false;
   constructor(readonly context: StoreContext, private readonly options: { pollMs?: number; takeoverMs?: number; retryBaseMs?: number; staleMs?: number } = {}) { this.queue = new JobQueue(context); }
   register(kind: JobKind, handler: JobHandler): () => void {
     this.handlers.set(kind, handler); this.wake(true);
@@ -55,6 +57,21 @@ export class DurableWorker {
   }
   async retry(id: string): Promise<Job> { const job = await this.queue.retry(id); this.wake(true); return job; }
   cancelDream(reason = new DreamStopped()): void { if (this.active?.job.kind === 'dream') this.active.abort.abort(reason); }
+  // 处理器已经结束。状态写入失败只能重试该次结果，不能重放模型或把成功误判为失败。
+  private async publish(...args: Parameters<JobQueue['settle']>): Promise<void> {
+    this.lease?.check();
+    const [job] = args;
+    try {
+      await this.queue.settle(...args);
+      this.unpublished.delete(job.id);
+    } catch (error) {
+      if (!this.unpublished.has(job.id)) this.context.logger.warn(`Job status write deferred: ${storageFailure(error).kind}.`);
+      this.unpublished.set(job.id, args);
+    }
+  }
+  private async flushResults(): Promise<void> {
+    for (const args of this.unpublished.values()) await this.publish(...args);
+  }
   private async tick(): Promise<void> {
     if (this.lease === undefined) {
       if (Date.now() < this.nextAcquire) return;
@@ -68,15 +85,24 @@ export class DurableWorker {
         return;
       }
     }
+    this.lease.check();
+    await this.flushResults();
+    if (this.interruptedClaim) {
+      // 领取可能在原子替换后、释放队列锁时失败，此时还未启动处理器。
+      await this.queue.recoverRunning(new Set(this.unpublished.keys()));
+      this.interruptedClaim = false;
+    }
     while (!this.closed) {
       this.lease.check();
       // 本地提交恢复先于领取任务，恢复故障不消耗其他知识任务的 attempt。
       await new DreamStore(this.context).recover(undefined, false);
-      const job = await this.queue.claim(new Set(this.handlers.keys()));
+      this.interruptedClaim = true;
+      const job = await this.queue.claim(new Set(this.handlers.keys()), this.unpublished);
+      this.interruptedClaim = false;
       if (job === null) return;
       const handler = this.handlers.get(job.kind);
       // 领取含 I/O；插件可能在这段等待中卸载，任务必须退回队列供重新注册后消费。
-      if (handler === undefined) { await this.queue.settle(job, 'queued'); return; }
+      if (handler === undefined) { await this.publish(job, 'queued'); return; }
       const active = { job, abort: new AbortController(), prepared: false };
       this.active = active;
       // 其他进程也会排入高优先级任务或暂停 Dream；模型等待期间轮询共享状态。
@@ -105,18 +131,18 @@ export class DurableWorker {
         // 处理器已结束，停止抢占轮询，避免与同一任务的状态提交反复争用文件。
         clearInterval(monitor);
         this.lease.check();
-        await this.queue.settle(job, 'succeeded', result === undefined ? {} : { result });
+        await this.publish(job, 'succeeded', result === undefined ? {} : { result });
       } catch (error) {
         clearInterval(monitor);
         const reason: unknown = active.abort.signal.aborted ? active.abort.signal.reason : error;
-        if (active.prepared) await this.queue.settle(job, job.attempts < 5 ? 'queued' : 'failed', { lastErrorKind: 'storage', lastError: '本地提交待 checkpoint 恢复；请检查存储后重试任务。', nextRunAt: Date.now() + 1000 });
-        else if (reason instanceof DreamStopped || reason instanceof DreamYield) await this.queue.settle(job, 'queued', { attempts: Math.max(0, job.attempts - 1) });
-        else if (this.closed || reason instanceof JobError && ['suspended', 'formation_blocked'].includes(reason.kind)) await this.queue.settle(job, 'queued');
-        else if (reason instanceof Preempted) await this.queue.settle(job, 'succeeded', { result: { skipped: 'superseded' } });
+        if (active.prepared) await this.publish(job, job.attempts < 5 ? 'queued' : 'failed', { lastErrorKind: 'storage', lastError: '本地提交待 checkpoint 恢复；请检查存储后重试任务。', nextRunAt: Date.now() + 1000 });
+        else if (reason instanceof DreamStopped || reason instanceof DreamYield) await this.publish(job, 'queued', { attempts: Math.max(0, job.attempts - 1) });
+        else if (this.closed || reason instanceof JobError && ['suspended', 'formation_blocked'].includes(reason.kind)) await this.publish(job, 'queued');
+        else if (reason instanceof Preempted) await this.publish(job, 'succeeded', { result: { skipped: 'superseded' } });
         else {
           const failure = reason instanceof JobError ? reason : storageFailure(reason);
           const retryable = (reason instanceof JobError ? reason.retryable : ['storage_lock', 'storage_busy'].includes(failure.kind)) && job.attempts < 5;
-          await this.queue.settle(job, retryable ? 'queued' : 'failed', {
+          await this.publish(job, retryable ? 'queued' : 'failed', {
             lastErrorKind: failure.kind,
             lastError: reason instanceof JobError ? reason.message + (reason.retryable && !retryable ? ' 已达到自动重试上限，请修正原因后手动重试任务。' : '') : failure.message,
             ...(retryable ? { nextRunAt: Date.now() + Math.max((this.options.retryBaseMs ?? 500) * 2 ** (job.attempts - 1), reason instanceof JobError ? reason.retryAfterMs ?? 0 : 0) } : {}),
@@ -129,7 +155,12 @@ export class DurableWorker {
     this.closed = true;
     if (this.timer !== undefined) clearInterval(this.timer);
     this.active?.abort.abort(new JobError('disposed', 'Worker disposed.'));
-    const finish = async () => { await this.ticking; if (this.lease !== undefined) { await this.lease.release(); this.lease = undefined; } };
+    const finish = async () => {
+      await this.ticking;
+      if (this.lease === undefined) return;
+      try { await this.flushResults(); }
+      finally { await this.lease.release(); this.lease = undefined; }
+    };
     const completion = finish();
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([completion, new Promise<void>((resolve) => { timer = setTimeout(() => { this.context.logger.warn('Worker is still reaching a safe point; lease retained until completion.'); resolve(); }, 10_000); })]);

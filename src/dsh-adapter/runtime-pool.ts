@@ -354,7 +354,7 @@ export class RuntimePool {
         if (component === 'inbox') { runtime.inbox = new AcnInbox(knowledge, backend, render); await runtime.inbox.start(); }
         if (component === 'dream') { runtime.dream = new AcnDream(knowledge, backend, render, () => this.pending, { workspace: () => readYamlOr(knowledge.context().paths.dreamWorkspace, z.string(), () => process.cwd()), run: autonomousDreamRunner(this.ctx) }); await runtime.dream.start(); }
         runtime.components.add(component);
-        for (const agent of this.ctx.agents.list()) if (this.allowed(agent.session.header) && this.readyFor(agent.session.header) === runtime) await this.foreground.run(agent.session.id, 'resume', undefined, (budget) => this.attach(agent.session.header, 'resume', false, budget));
+        for (const agent of this.ctx.agents.list()) if (this.allowed(agent.session.header) && this.readyFor(agent.session.header) === runtime) await this.foreground.run(agent.session.id, 'resume', undefined, (budget) => this.attach(agent.session.header, 'resume', false, budget), 'warmup');
       } else {
         runtime.components.delete(component);
         if (component === 'formation') await runtime.formation.close();
@@ -607,7 +607,7 @@ export class RuntimePool {
       if (config !== undefined && !this.preferredWorkers.has(identityOf(config))) this.prefer(agent.session.header);
     }
     await Promise.all(existing.map(async (agent) => {
-      if (!this.isBase(this.key(agent.session.header))) await this.foreground.run(agent.session.id, 'resume', undefined, (budget) => this.attach(agent.session.header, 'resume', false, budget));
+      if (!this.isBase(this.key(agent.session.header))) await this.foreground.run(agent.session.id, 'resume', undefined, (budget) => this.attach(agent.session.header, 'resume', false, budget), 'warmup');
       this.resumed.add(agent.session.id);
     }));
   }

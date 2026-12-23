@@ -30,6 +30,12 @@ export class KnowledgeSessions {
     await this.flush(id);
     const stored = await this.store.read(id);
     let state = KnowledgeSessionStateSchema.parse(stored ?? { schemaVersion: 1 });
+    // 已冻结的目录按原样恢复。回写同一份旧快照会争抢会话锁，还可能覆盖并发更新的通知游标。
+    if (state.catalog !== undefined && (source === 'resume' || source === 'compact')) {
+      signal?.throwIfAborted();
+      this.states.set(id, state);
+      return;
+    }
     if (state.catalog === undefined && parentId !== undefined && source !== 'clear') {
       await this.flush(parentId);
       const parent = KnowledgeSessionStateSchema.parse(await this.store.read(parentId) ?? { schemaVersion: 1 });
